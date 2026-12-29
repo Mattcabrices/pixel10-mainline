@@ -1,0 +1,618 @@
+--- a/imagination/pvr_ccb.c
++++ b/imagination/pvr_ccb.c
+@@ -505,42 +505,53 @@ struct pvr_kccb_fence {
+ 
+ 	/** @node: Node used to insert the fence in the pvr_device::kccb::waiters list. */
+ 	struct list_head node;
++
++	/**
++	 * @reserved: The job holds a slot. Protected by the kernel CCB's lock
++	 * until the job sends its command or gives the slot back.
++	 */
++	bool reserved;
+ };
+ 
+-/**
+- * pvr_kccb_wake_up_waiters() - Check the KCCB waiters
+- * @pvr_dev: Target PowerVR device
+- *
+- * Signal as many KCCB fences as we have slots available.
++/* Transfer an available slot to the oldest waiter. The job owns the
++ * list entry and removes it under this same lock if it is cancelled.
+  */
+-void pvr_kccb_wake_up_waiters(struct pvr_device *pvr_dev)
++static void pvr_kccb_grant_waiter_locked(struct pvr_device *pvr_dev)
+ {
+-	struct pvr_kccb_fence *fence, *tmp_fence;
+-	u32 used_count, available_count;
++	struct pvr_kccb_fence *fence;
+ 
+-	/* Wake up those waiting for KCCB slot execution. */
+-	wake_up_all(&pvr_dev->kccb.rtn_q);
++	lockdep_assert_held(&pvr_dev->kccb.ccb.lock);
++	fence = list_first_entry(&pvr_dev->kccb.waiters, struct pvr_kccb_fence, node);
++	list_del_init(&fence->node);
++	fence->reserved = true;
++	dma_fence_signal(&fence->base);
++}
+ 
+-	/* Then iterate over all KCCB fences and signal as many as we can. */
+-	mutex_lock(&pvr_dev->kccb.ccb.lock);
+-	used_count = pvr_kccb_used_slot_count_locked(pvr_dev);
++/* Grant free ring space to queued jobs before admitting a new waiter. */
++static u32 pvr_kccb_distribute_slots_locked(struct pvr_device *pvr_dev)
++{
++	u32 used = pvr_kccb_used_slot_count_locked(pvr_dev);
++	u32 capacity = pvr_kccb_capacity(pvr_dev);
++	u32 available;
+ 
+-	if (WARN_ON(used_count + pvr_dev->kccb.reserved_count > pvr_kccb_capacity(pvr_dev)))
+-		goto out_unlock;
++	if (WARN_ON(used > capacity || pvr_dev->kccb.reserved_count > capacity - used))
++		return 0;
+ 
+-	available_count = pvr_kccb_capacity(pvr_dev) - used_count - pvr_dev->kccb.reserved_count;
+-	list_for_each_entry_safe(fence, tmp_fence, &pvr_dev->kccb.waiters, node) {
+-		if (!available_count)
+-			break;
+-
+-		list_del(&fence->node);
++	available = capacity - used - pvr_dev->kccb.reserved_count;
++	while (available && !list_empty(&pvr_dev->kccb.waiters)) {
+ 		pvr_dev->kccb.reserved_count++;
+-		available_count--;
+-		dma_fence_signal(&fence->base);
+-		dma_fence_put(&fence->base);
++		pvr_kccb_grant_waiter_locked(pvr_dev);
++		available--;
+ 	}
++	return available;
++}
+ 
+-out_unlock:
++void pvr_kccb_wake_up_waiters(struct pvr_device *pvr_dev)
++{
++	wake_up_all(&pvr_dev->kccb.rtn_q);
++
++	mutex_lock(&pvr_dev->kccb.ccb.lock);
++	pvr_kccb_distribute_slots_locked(pvr_dev);
+ 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
+ }
+ 
+@@ -591,6 +602,7 @@ struct dma_fence *pvr_kccb_fence_alloc(void)
+ 	if (!kccb_fence)
+ 		return NULL;
+ 
++	INIT_LIST_HEAD(&kccb_fence->node);
+ 	return &kccb_fence->base;
+ }
+ 
+@@ -622,54 +634,78 @@ void pvr_kccb_fence_put(struct dma_fence *fence)
+  * Try to reserve a KCCB slot, and if there's no slot available,
+  * initializes the fence object and queue it to the waiters list.
+  *
+- * If NULL is returned, that means the slot is reserved. In that case,
+- * the @f is freed and shouldn't be accessed after that point.
++ * The job keeps @f until it submits or is cancelled. Repeated prepare
++ * callbacks for an already granted reservation do not claim another slot.
+  *
+- * Return:
+- *  * NULL if a slot was available directly, or
+- *  * A valid dma_fence object to wait on if no slot was available.
++ * Return: NULL when reserved, or a reference to the fence to wait on.
+  */
+ struct dma_fence *
+ pvr_kccb_reserve_slot(struct pvr_device *pvr_dev, struct dma_fence *f)
+ {
+ 	struct pvr_kccb_fence *fence = container_of(f, struct pvr_kccb_fence, base);
+-	struct dma_fence *out_fence = NULL;
+-	u32 used_count;
++	struct dma_fence *wait = NULL;
+ 
+ 	mutex_lock(&pvr_dev->kccb.ccb.lock);
++	if (fence->reserved)
++		goto out;
+ 
+-	used_count = pvr_kccb_used_slot_count_locked(pvr_dev);
+-	if (pvr_dev->kccb.reserved_count >= pvr_kccb_capacity(pvr_dev) - used_count) {
+-		dma_fence_init(&fence->base, &pvr_kccb_fence_ops,
+-			       &pvr_dev->kccb.fence_ctx.lock,
++	if (!list_empty(&fence->node)) {
++		wait = dma_fence_get(f);
++	} else if (pvr_kccb_distribute_slots_locked(pvr_dev)) {
++		pvr_dev->kccb.reserved_count++;
++		fence->reserved = true;
++	} else {
++		dma_fence_init(f, &pvr_kccb_fence_ops, &pvr_dev->kccb.fence_ctx.lock,
+ 			       pvr_dev->kccb.fence_ctx.id,
+ 			       atomic_inc_return(&pvr_dev->kccb.fence_ctx.seqno));
+-		out_fence = dma_fence_get(&fence->base);
+ 		list_add_tail(&fence->node, &pvr_dev->kccb.waiters);
+-	} else {
+-		pvr_kccb_fence_put(f);
+-		pvr_dev->kccb.reserved_count++;
++		wait = dma_fence_get(f);
+ 	}
+-
++out:
+ 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
++	return wait;
++}
+ 
+-	return out_fence;
++static void pvr_kccb_release_slot_locked(struct pvr_device *pvr_dev)
++{
++	lockdep_assert_held(&pvr_dev->kccb.ccb.lock);
++	if (WARN_ON(!pvr_dev->kccb.reserved_count))
++		return;
++
++	if (list_empty(&pvr_dev->kccb.waiters))
++		pvr_dev->kccb.reserved_count--;
++	else
++		pvr_kccb_grant_waiter_locked(pvr_dev);
+ }
+ 
+-/**
+- * pvr_kccb_release_slot() - Release a KCCB slot reserved with
+- * pvr_kccb_reserve_slot()
+- * @pvr_dev: Target PowerVR device
+- *
+- * Should only be called if something failed after the
+- * pvr_kccb_reserve_slot() call and you know you won't call
+- * pvr_kccb_send_cmd_reserved().
+- */
++/* No firmware access: the slot has not been published to the ring. */
++void pvr_kccb_cancel_job_slot(struct pvr_device *pvr_dev, struct dma_fence *f)
++{
++	struct pvr_kccb_fence *fence;
++
++	if (!f)
++		return;
++
++	might_sleep();
++	fence = container_of(f, struct pvr_kccb_fence, base);
++	mutex_lock(&pvr_dev->kccb.ccb.lock);
++	if (!list_empty(&fence->node)) {
++		list_del_init(&fence->node);
++		dma_fence_set_error(f, -ECANCELED);
++		dma_fence_signal(f);
++	} else if (fence->reserved) {
++		fence->reserved = false;
++		pvr_kccb_release_slot_locked(pvr_dev);
++	}
++	mutex_unlock(&pvr_dev->kccb.ccb.lock);
++	pvr_kccb_fence_put(f);
++}
++
++/* Release a synchronous reservation without sending its command. */
+ void pvr_kccb_release_slot(struct pvr_device *pvr_dev)
+ {
+ 	mutex_lock(&pvr_dev->kccb.ccb.lock);
+-	if (!WARN_ON(!pvr_dev->kccb.reserved_count))
+-		pvr_dev->kccb.reserved_count--;
++	pvr_kccb_release_slot_locked(pvr_dev);
+ 	mutex_unlock(&pvr_dev->kccb.ccb.lock);
+ }
+ 
+--- a/imagination/pvr_ccb.h
++++ b/imagination/pvr_ccb.h
+@@ -51,6 +51,7 @@ void pvr_ccb_fini(struct pvr_ccb *ccb);
+ void pvr_fwccb_process(struct pvr_device *pvr_dev);
+ 
+ struct dma_fence *pvr_kccb_fence_alloc(void);
++void pvr_kccb_cancel_job_slot(struct pvr_device *pvr_dev, struct dma_fence *f);
+ void pvr_kccb_fence_put(struct dma_fence *fence);
+ struct dma_fence *
+ pvr_kccb_reserve_slot(struct pvr_device *pvr_dev, struct dma_fence *f);
+--- a/imagination/pvr_job.c
++++ b/imagination/pvr_job.c
+@@ -29,12 +29,12 @@ static void pvr_job_release(struct kref *kref)
+ 	xa_erase(&job->pvr_dev->job_ids, job->id);
+ 
+ 	pvr_hwrt_data_put(job->hwrt);
+-	pvr_context_put(job->ctx);
+ 
+ 	WARN_ON(job->paired_job);
+ 
+ 	pvr_queue_job_cleanup(job);
+ 	pvr_job_release_pm_ref(job);
++	pvr_context_put(job->ctx);
+ 
+ 	kfree(job->cmd);
+ 	kfree(job);
+@@ -59,7 +59,7 @@ pvr_job_put(struct pvr_job *job)
+  * @stream_size: Size of command stream, in bytes.
+  * @job: Pointer to job.
+  *
+- * Caller is responsible for freeing the output structure.
++ * The job owns the command buffer, including on a stream parsing error.
+  *
+  * Returns:
+  *  * 0 on success,
+@@ -70,19 +70,13 @@ static int
+ pvr_job_process_stream(struct pvr_device *pvr_dev, const struct pvr_stream_cmd_defs *cmd_defs,
+ 		       void *stream, u32 stream_size, struct pvr_job *job)
+ {
+-	int err;
+-
+ 	job->cmd = kzalloc(cmd_defs->dest_size, GFP_KERNEL);
+ 	if (!job->cmd)
+ 		return -ENOMEM;
+ 
+ 	job->cmd_len = cmd_defs->dest_size;
+ 
+-	err = pvr_stream_process(pvr_dev, cmd_defs, stream, stream_size, job->cmd);
+-	if (err)
+-		kfree(job->cmd);
+-
+-	return err;
++	return pvr_stream_process(pvr_dev, cmd_defs, stream, stream_size, job->cmd);
+ }
+ 
+ static int pvr_fw_cmd_init(struct pvr_device *pvr_dev, struct pvr_job *job,
+--- a/imagination/pvr_laguna.c
++++ b/imagination/pvr_laguna.c
+@@ -459,22 +459,22 @@ static int pvr_laguna_tz_xchg(struct pvr_laguna_tz *tz,
+ 	if (!tz->chan) {
+ 		ret = pvr_laguna_tz_connect(tz);
+ 		if (ret)
+-			goto out_unlock;
++			goto detach;
+ 	}
+ 
+ 	txbuf = tipc_chan_get_txbuf_timeout(tz->chan,
+ 					    PVR_LAGUNA_TZ_BUF_TIMEOUT_MS);
+ 	if (IS_ERR(txbuf)) {
+ 		ret = PTR_ERR(txbuf);
+-		goto out_unlock;
++		goto detach;
+ 	}
+ 	if (mb_avail_space(txbuf) < req_len) {
+ 		dev_err(tz->dev,
+ 			"pixel_gpu TZ: txbuf too small (%zu < %zu)\n",
+ 			mb_avail_space(txbuf), req_len);
+ 		tipc_chan_put_txbuf(tz->chan, txbuf);
+ 		ret = -EMSGSIZE;
+-		goto out_unlock;
++		goto detach;
+ 	}
+ 	memcpy(mb_put_data(txbuf, req_len), req, req_len);
+ 
+@@ -505,6 +505,7 @@ static int pvr_laguna_tz_xchg(struct pvr_laguna_tz *tz,
+ 
+ 	ret = 0;
+ detach:
++	/* A failed retry must also detach the caller's response buffer. */
+ 	mutex_lock(&tz->rsp_lock);
+ 	if (!ret)
+ 		ret = tz->rsp_res;
+@@ -515,7 +516,6 @@ detach:
+ 		if (ret == -ENOMSG)
+ 			ret = -ECONNRESET;
+ 	}
+-out_unlock:
+ 	mutex_unlock(&tz->req_lock);
+ 	return ret;
+ }
+@@ -533,6 +533,11 @@ static int pvr_laguna_tz_xchg(struct pvr_laguna_tz *tz,
+ }
+ #endif
+ 
++static void pvr_laguna_tz_release(void *data)
++{
++	pvr_laguna_tz_close(data);
++}
++
+ static void pvr_laguna_tz_init(struct pvr_laguna_tz *tz, struct device *dev)
+ {
+ 	tz->dev = dev;
+@@ -893,6 +898,11 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
+ 		return err;
+ 	}
+ 
++	if (parsed.bvnc != pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id))
++		drm_warn(drm_dev,
++			 "signed firmware GPU ID %#llx differs from hardware GPU ID %#llx; compatibility is unverified\n",
++			 parsed.bvnc, pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id));
++
+ 	if (parsed.ddk_valid)
+ 		snprintf(ddk, sizeof(ddk), "%u.%u", parsed.ddk_major, parsed.ddk_minor);
+ 
+@@ -1099,8 +1109,14 @@ int pvr_laguna_fw_start(struct pvr_device *pvr_dev)
+ 
+ 	err = pvr_laguna_smc_gpu_control(pvr_dev,
+ 					 PVR_LAGUNA_OEM_GPU_CONTROL_START);
+-	if (err)
++	if (err) {
++		/*
++		 * Google's driver sends no STOP after a failed START. Latching
++		 * wedged also keeps the later cleanup from sending one.
++		 */
++		WRITE_ONCE(laguna->fw_wedged, true);
+ 		return err;
++	}
+ 
+ 	if (!READ_ONCE(laguna->fw_running))
+ 		drm_info(from_pvr_device(pvr_dev),
+@@ -3259,6 +3275,12 @@ int pvr_laguna_fw_wait_boot(struct pvr_device *pvr_dev)
+ 		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_SCRATCH0));
+ 	pvr_laguna_dump_fw_state(pvr_dev, "boot-timeout");
+ 
++	/* No retry after an unproven boot, even if STOP reports success. */
++	pvr_laguna_fw_stop(pvr_dev);
++	WRITE_ONCE(laguna->fw_wedged, true);
++	if (pvr_dev->sched_wq && READ_ONCE(pvr_dev->fw_dev.initialised))
++		queue_work(pvr_dev->sched_wq, &laguna->restart_work);
++
+ 	return -ETIMEDOUT;
+ }
+ 
+@@ -3388,7 +3410,9 @@ int pvr_laguna_fw_init(struct pvr_device *pvr_dev)
+ 	if (err)
+ 		goto err_destroy_fwif;
+ 
+-	pvr_laguna_fw_wait_boot(pvr_dev);
++	err = pvr_laguna_fw_wait_boot(pvr_dev);
++	if (err)
++		goto err_destroy_fwif;
+ 
+ 	WRITE_ONCE(fw_dev->initialised, true);
+ 	return 0;
+@@ -3678,6 +3702,12 @@ static int pvr_laguna_power_init(struct pvr_device *pvr_dev)
+ 		return err;
+ 
+ 	pvr_laguna_tz_init(&laguna->tz, dev);
++
++	/* The channel callbacks use laguna->tz, so close it before laguna goes. */
++	err = devm_add_action_or_reset(dev, pvr_laguna_tz_release, &laguna->tz);
++	if (err)
++		return err;
++
+ 	pvr_dev->laguna = laguna;
+ 	pvr_laguna_devfreq_init(pvr_dev, laguna);
+ 
+--- a/imagination/pvr_power.c
++++ b/imagination/pvr_power.c
+@@ -220,7 +220,7 @@ pvr_watchdog_kccb_stalled(struct pvr_device *pvr_dev)
+ 		bool has_active_contexts;
+ 
+ 		mutex_lock(&pvr_dev->queues.lock);
+-		has_active_contexts = list_empty(&pvr_dev->queues.active);
++		has_active_contexts = !list_empty(&pvr_dev->queues.active);
+ 		mutex_unlock(&pvr_dev->queues.lock);
+ 
+ 		if (has_active_contexts) {
+--- a/imagination/pvr_queue.c
++++ b/imagination/pvr_queue.c
+@@ -528,38 +528,6 @@ pvr_queue_get_job_cccb_fence(struct pvr_queue *queue, struct pvr_job *job)
+ 	return dma_fence_get(job->cccb_fence);
+ }
+ 
+-/**
+- * pvr_queue_get_job_kccb_fence() - Get the KCCB fence attached to a job.
+- * @queue: The queue this job will be submitted to.
+- * @job: The job to get the KCCB fence on.
+- *
+- * The KCCB fence is a synchronization primitive allowing us to delay job
+- * submission until there's enough space in the KCCB to submit the job.
+- *
+- * Return:
+- *  * NULL if there's enough space in the KCCB to submit this job, or
+- *  * A valid dma_fence object otherwise.
+- */
+-static struct dma_fence *
+-pvr_queue_get_job_kccb_fence(struct pvr_queue *queue, struct pvr_job *job)
+-{
+-	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
+-	struct dma_fence *kccb_fence = NULL;
+-
+-	/* If the fence is NULL, that means we already checked that we had
+-	 * enough space in the KCCB for our job.
+-	 */
+-	if (!job->kccb_fence)
+-		return NULL;
+-
+-	if (!WARN_ON(job->kccb_fence->ops)) {
+-		kccb_fence = pvr_kccb_reserve_slot(pvr_dev, job->kccb_fence);
+-		job->kccb_fence = NULL;
+-	}
+-
+-	return kccb_fence;
+-}
+-
+ static struct dma_fence *
+ pvr_queue_get_paired_frag_job_dep(struct pvr_job *job)
+ {
+@@ -634,22 +602,14 @@ pvr_queue_prepare_job(struct drm_sched_job *sched_job,
+ 	 */
+ 	internal_dep = pvr_queue_get_job_cccb_fence(queue, job);
+ 
+-	/* KCCB fence is used to make sure we have a KCCB slot to queue our
+-	 * CMD_KICK.
+-	 */
+ 	if (!internal_dep)
+-		internal_dep = pvr_queue_get_job_kccb_fence(queue, job);
++		internal_dep = pvr_queue_get_paired_frag_job_dep(job);
+ 
+-	/* Any extra internal dependency should be added here, using the following
+-	 * pattern:
+-	 *
+-	 *	if (!internal_dep)
+-	 *		internal_dep = pvr_queue_get_job_xxxx_fence(queue, job);
++	/* Claim one kernel-ring slot per kick, after both client rings and
++	 * the paired fragment's dependencies are ready.
+ 	 */
+-
+-	/* The paired job fence should come last, when everything else is ready. */
+-	if (!internal_dep)
+-		internal_dep = pvr_queue_get_paired_frag_job_dep(job);
++	if (!internal_dep && job->kccb_fence)
++		internal_dep = pvr_kccb_reserve_slot(job->pvr_dev, job->kccb_fence);
+ 
+ 	return internal_dep;
+ }
+@@ -815,15 +775,21 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	err = pvr_job_get_pm_ref(job);
+-	if (WARN_ON(err))
+-		return ERR_PTR(err);
++	if (err)
++		goto err_cancel_slot;
+ 
+ 	if (job->paired_job) {
+ 		err = pvr_job_get_pm_ref(job->paired_job);
+-		if (WARN_ON(err))
+-			return ERR_PTR(err);
++		if (err) {
++			pvr_job_release_pm_ref(job);
++			goto err_cancel_slot;
++		}
+ 	}
+ 
++	/* The reserved send below consumes the slot. */
++	pvr_kccb_fence_put(job->kccb_fence);
++	job->kccb_fence = NULL;
++
+ 	/* Submit our job to the CCCB */
+ 	pvr_queue_submit_job_to_cccb(job);
+ 
+@@ -859,6 +825,18 @@ static struct dma_fence *pvr_queue_run_job(struct drm_sched_job *sched_job)
+ 	}
+ 
+ 	return dma_fence_get(job->done_fence);
++
++err_cancel_slot:
++	pvr_kccb_cancel_job_slot(pvr_dev, job->kccb_fence);
++	job->kccb_fence = NULL;
++	if (job->paired_job) {
++		/* The paired scheduler takes this fence as its parent. There
++		 * will be no fragment interrupt for an unsubmitted kick.
++		 */
++		dma_fence_set_error(job->paired_job->done_fence, err);
++		dma_fence_signal(job->paired_job->done_fence);
++	}
++	return ERR_PTR(err);
+ }
+ 
+ static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
+@@ -1277,7 +1255,7 @@ void pvr_queue_job_cleanup(struct pvr_job *job)
+ {
+ 	pvr_queue_fence_put(job->done_fence);
+ 	pvr_queue_fence_put(job->cccb_fence);
+-	pvr_kccb_fence_put(job->kccb_fence);
++	pvr_kccb_cancel_job_slot(job->pvr_dev, job->kccb_fence);
+ 
+ 	if (job->base.s_fence)
+ 		drm_sched_job_cleanup(&job->base);
+--- a/imagination/pvr_vm.c
++++ b/imagination/pvr_vm.c
+@@ -185,7 +185,7 @@ struct pvr_vm_bind_op {
+ 	/** @mmu_op_ctx: MMU op context. */
+ 	struct pvr_mmu_op_context *mmu_op_ctx;
+ 
+-	/** @gpuvm_bo: Prealloced wrapped BO for attaching to the gpuvm. */
++	/** @gpuvm_bo: Wrapper for a new mapping, held under the BO reservation. */
+ 	struct drm_gpuvm_bo *gpuvm_bo;
+ 
+ 	/**
+@@ -237,9 +237,16 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
+ 			.map.gem.obj = gem_from_pvr_gem(bind_op->pvr_obj),
+ 			.map.gem.offset = bind_op->offset,
+ 		};
+-
+-		return drm_gpuvm_sm_map(&bind_op->vm_ctx->gpuvm_mgr,
+-					bind_op, &map_req);
++		struct drm_gpuvm *gpuvm = &bind_op->vm_ctx->gpuvm_mgr;
++		int err;
++
++		bind_op->gpuvm_bo = drm_gpuvm_bo_obtain_locked(gpuvm,
++							       map_req.map.gem.obj);
++		if (IS_ERR(bind_op->gpuvm_bo))
++			return PTR_ERR(bind_op->gpuvm_bo);
++		err = drm_gpuvm_sm_map(gpuvm, bind_op, &map_req);
++		drm_gpuvm_bo_put(bind_op->gpuvm_bo);
++		return err;
+ 	}
+ 
+ 	case PVR_VM_BIND_TYPE_UNMAP:
+@@ -258,8 +265,6 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
+ 
+ static void pvr_vm_bind_op_fini(struct pvr_vm_bind_op *bind_op)
+ {
+-	drm_gpuvm_bo_put(bind_op->gpuvm_bo);
+-
+ 	kfree(bind_op->new_va);
+ 	kfree(bind_op->prev_va);
+ 	kfree(bind_op->next_va);
+@@ -277,7 +282,6 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
+ 			struct pvr_gem_object *pvr_obj, u64 offset,
+ 			u64 device_addr, u64 size)
+ {
+-	struct drm_gem_object *obj = gem_from_pvr_gem(pvr_obj);
+ 	const bool is_user = vm_ctx != vm_ctx->pvr_dev->kernel_vm_ctx;
+ 	const u64 pvr_obj_size = pvr_gem_object_size(pvr_obj);
+ 	struct sg_table *sgt;
+@@ -299,12 +303,6 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
+ 
+ 	bind_op->type = PVR_VM_BIND_TYPE_MAP;
+ 
+-	dma_resv_lock(obj->resv, NULL);
+-	bind_op->gpuvm_bo = drm_gpuvm_bo_obtain_locked(&vm_ctx->gpuvm_mgr, obj);
+-	dma_resv_unlock(obj->resv);
+-	if (IS_ERR(bind_op->gpuvm_bo))
+-		return PTR_ERR(bind_op->gpuvm_bo);
+-
+ 	bind_op->new_va = kzalloc_obj(*bind_op->new_va);
+ 	bind_op->prev_va = kzalloc_obj(*bind_op->prev_va);
+ 	bind_op->next_va = kzalloc_obj(*bind_op->next_va);
+@@ -462,6 +460,8 @@ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
+ static int
+ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
+ {
++	/* The split parts belong to the object of the mapping being split. */
++	struct drm_gpuvm_bo *vm_bo = op->remap.unmap->va->vm_bo;
+ 	struct pvr_vm_bind_op *ctx = op_ctx;
+ 	u64 va_start = 0, va_range = 0;
+ 	int err;
+@@ -474,17 +474,16 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
+ 	/* No actual remap required: the page table tree depth is fixed to 3,
+ 	 * and we use 4k page table entries only for now.
+ 	 */
+-	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
++	drm_gpuva_remap(op->remap.prev ? &ctx->prev_va->base : NULL,
++			op->remap.next ? &ctx->next_va->base : NULL, &op->remap);
+ 
+ 	if (op->remap.prev) {
+-		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
+-		drm_gpuva_link(&ctx->prev_va->base, ctx->gpuvm_bo);
++		drm_gpuva_link(&ctx->prev_va->base, vm_bo);
+ 		ctx->prev_va = NULL;
+ 	}
+ 
+ 	if (op->remap.next) {
+-		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
+-		drm_gpuva_link(&ctx->next_va->base, ctx->gpuvm_bo);
++		drm_gpuva_link(&ctx->next_va->base, vm_bo);
+ 		ctx->next_va = NULL;
+ 	}
+ 
+@@ -837,9 +836,16 @@ pvr_vm_lock_extra(struct drm_gpuvm_exec *vm_exec)
+ {
+ 	struct pvr_vm_bind_op *bind_op = vm_exec->extra.priv;
+ 	struct pvr_gem_object *pvr_obj = bind_op->pvr_obj;
++	int err;
+ 
+-	/* Acquire lock on the GEM object being mapped/unmapped. */
+-	return drm_exec_lock_obj(&vm_exec->exec, gem_from_pvr_gem(pvr_obj));
++	/* MAP may replace several unrelated BOs. The GPUVA link lists of
++	 * each original BO are changed under its own reservation.
++	 */
++	err = drm_exec_lock_obj(&vm_exec->exec, gem_from_pvr_gem(pvr_obj));
++	if (err)
++		return err;
++	return drm_gpuvm_prepare_range(vm_exec->vm, &vm_exec->exec, bind_op->device_addr,
++				       bind_op->size, 0);
+ }
+ 
+ /**

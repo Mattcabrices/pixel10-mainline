@@ -1,0 +1,70 @@
+Subject: wifi: brcmfmac: pcie: keep the Laguna BCM4390 out of D3cold
+
+With the interface down, the BCM4390 runtime-suspends after 200 ms and
+the root port follows it into D3cold. The chip loses its firmware, so
+the next open finds the bus down, schedules a reset and fails with
+-EAGAIN. The reload finishes with the interface still down, the device
+goes idle and loses power again. Wi-Fi can then never be turned on.
+
+Disallow D3cold while the driver is bound. The device still enters D3
+when idle and hot-resumes with its firmware running.
+
+Tested on a Pixel 10 Pro XL (mustang).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+---
+ drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 311558475..aa71aa0e5 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3696,6 +3696,13 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		(void)pm_runtime_set_active(&pdev->dev);
+ 		/* Avoid pci_pme_list_scan() polling 0xffff config space when RC gates off. */
+ 		pdev->pme_poll = false;
++		/*
++		 * The firmware is lost in D3cold, and opening the interface
++		 * fails until it is loaded again. With the interface still
++		 * down the device is idle once that is done, and would be
++		 * powered off again before a retry can succeed. Stay in D3hot.
++		 */
++		pci_d3cold_disable(pdev);
+ 		/* Keep runtime-suspended D3cold endpoints asleep across s2idle/suspend. */
+ 		dev_pm_set_driver_flags(&pdev->dev,
+ 					DPM_FLAG_SMART_SUSPEND |
+@@ -3710,8 +3717,10 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (ret < 0) {
+ 		brcmf_pcie_unregister_pm_notifier(devinfo);
+ 		kfree(fwreq);
+-		if (devinfo->laguna_rpm)
++		if (devinfo->laguna_rpm) {
+ 			pm_runtime_dont_use_autosuspend(&pdev->dev);
++			pci_d3cold_enable(pdev);
++		}
+ 		goto fail_brcmf;
+ 	}
+ 	return 0;
+@@ -3797,8 +3806,10 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 		devinfo->rpm_reset_held = false;
+ 		pm_runtime_put_noidle(&pdev->dev);
+ 	}
+-	if (devinfo->laguna_rpm)
++	if (devinfo->laguna_rpm) {
+ 		pm_runtime_dont_use_autosuspend(&pdev->dev);
++		pci_d3cold_enable(pdev);
++	}
+ 
+ 	kfree(devinfo);
+ 	dev_set_drvdata(&pdev->dev, NULL);
+@@ -4082,7 +4093,7 @@ static int brcmf_pcie_runtime_suspend(struct device *dev)
+ 	    devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+ 		return 0;
+ 
+-	/* Allow RC/pwrctrl to drop to D3cold when interfaces are idle/down. */
++	/* Idle with the interfaces down: nothing to wake up for. */
+ 	device_set_wakeup_enable(dev, false);
+ 
+ 	err = brcmf_pcie_pm_enter_D3(dev);

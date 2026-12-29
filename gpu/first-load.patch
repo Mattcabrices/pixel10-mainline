@@ -1,0 +1,369 @@
+
+--- a/drivers/gpu/drm/imagination/pvr_device.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_device.c	2026-12-29 12:29:52.859348707 -0500
+@@ -761,6 +761,8 @@
+ 	return 0;
+ 
+ err_vm_ctx_put:
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return err;
+ 	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
+ 		pvr_vm_context_put(pvr_dev->kernel_vm_ctx);
+ 		pvr_dev->kernel_vm_ctx = NULL;
+@@ -781,6 +783,9 @@
+ 	else
+ 		pvr_fw_fini(pvr_dev);
+ 
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return;
++
+ 	if (pvr_dev->fw_dev.processor_type != PVR_FW_PROCESSOR_TYPE_MIPS) {
+ 		WARN_ON(!pvr_vm_context_put(pvr_dev->kernel_vm_ctx));
+ 		pvr_dev->kernel_vm_ctx = NULL;
+@@ -855,6 +860,8 @@
+ 	pvr_device_gpu_fini(pvr_dev);
+ 
+ err_pm_runtime_put:
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return err;
+ 	pm_runtime_put_sync_suspend(dev);
+ 
+ 	return err;
+
+--- a/drivers/gpu/drm/imagination/pvr_drv.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_drv.c	2026-12-29 12:30:38.382230205 -0500
+@@ -25,6 +25,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_gem.h>
+ #include <drm/drm_ioctl.h>
++#include <drm/drm_print.h>
+ 
+ #include <linux/err.h>
+ #include <linux/export.h>
+@@ -1457,6 +1458,17 @@
+ 	pvr_device_fini(pvr_dev);
+ 
+ err_watchdog_fini:
++	/* Returning an error would release devres underneath a possibly live GPU. */
++	if (pvr_laguna_retain_resources(pvr_dev)) {
++		pvr_watchdog_fini(pvr_dev);
++		pvr_laguna_fw_stop(pvr_dev);
++		pvr_device_lost(pvr_dev);
++		pm_runtime_get_noresume(drm_dev->dev);
++		drm_err(drm_dev,
++			"Laguna probe failed (%d); retaining lost device binding until reboot\n",
++			err);
++		return 0;
++	}
+ 	pvr_watchdog_fini(pvr_dev);
+ 
+ 	pvr_queue_device_fini(pvr_dev);
+@@ -1539,6 +1551,8 @@
+ 	.remove = pvr_remove,
+ 	.driver = {
+ 		.name = PVR_DRIVER_NAME,
++		/* First-load containment also requires devres to remain attached. */
++		.suppress_bind_attrs = true,
+ 		.pm = &pvr_pm_ops,
+ 		.of_match_table = dt_match,
+ 	},
+
+--- a/drivers/gpu/drm/imagination/pvr_fw.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_fw.c	2026-12-29 12:29:52.860130423 -0500
+@@ -1451,6 +1451,9 @@
+ 	struct drm_gem_object *gem_obj = gem_from_pvr_gem(pvr_obj);
+ 	struct pvr_device *pvr_dev = to_pvr_device(gem_obj->dev);
+ 
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return;
++
+ 	mutex_lock(&pvr_dev->fw_dev.fw_objs.lock);
+ 	list_del(&fw_obj->node);
+ 	mutex_unlock(&pvr_dev->fw_dev.fw_objs.lock);
+
+--- a/drivers/gpu/drm/imagination/pvr_gem.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_gem.c	2026-12-29 12:29:52.860492532 -0500
+@@ -3,6 +3,7 @@
+ 
+ #include "pvr_device.h"
+ #include "pvr_gem.h"
++#include "pvr_laguna.h"
+ #include "pvr_vm.h"
+ 
+ #include <drm/drm_gem.h>
+@@ -27,6 +28,9 @@
+ {
+ 	struct drm_gem_shmem_object *shmem_obj = to_drm_gem_shmem_obj(obj);
+ 
++	if (pvr_laguna_retain_resources(to_pvr_device(obj->dev)))
++		return;
++
+ 	shmem_obj->pages_mark_dirty_on_put = true;
+ 	drm_gem_shmem_free(shmem_obj);
+ }
+
+--- a/drivers/gpu/drm/imagination/pvr_laguna.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_laguna.c	2026-12-29 12:29:52.860924333 -0500
+@@ -48,6 +48,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
+ #include <linux/mm.h>
++#include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -459,14 +460,14 @@
+ 	if (!tz->chan) {
+ 		ret = pvr_laguna_tz_connect(tz);
+ 		if (ret)
+-			goto out_unlock;
++			goto detach;
+ 	}
+ 
+ 	txbuf = tipc_chan_get_txbuf_timeout(tz->chan,
+ 					    PVR_LAGUNA_TZ_BUF_TIMEOUT_MS);
+ 	if (IS_ERR(txbuf)) {
+ 		ret = PTR_ERR(txbuf);
+-		goto out_unlock;
++		goto detach;
+ 	}
+ 	if (mb_avail_space(txbuf) < req_len) {
+ 		dev_err(tz->dev,
+@@ -474,7 +475,7 @@
+ 			mb_avail_space(txbuf), req_len);
+ 		tipc_chan_put_txbuf(tz->chan, txbuf);
+ 		ret = -EMSGSIZE;
+-		goto out_unlock;
++		goto detach;
+ 	}
+ 	memcpy(mb_put_data(txbuf, req_len), req, req_len);
+ 
+@@ -505,6 +506,7 @@
+ 
+ 	ret = 0;
+ detach:
++	/* A failed retry must also detach the caller's response buffer. */
+ 	mutex_lock(&tz->rsp_lock);
+ 	if (!ret)
+ 		ret = tz->rsp_res;
+@@ -516,7 +518,6 @@
+ 		if (ret == -ENOMSG)
+ 			ret = -ECONNRESET;
+ 	}
+-out_unlock:
+ 	mutex_unlock(&tz->req_lock);
+ 	return ret;
+ }
+@@ -893,6 +894,11 @@
+ 		return err;
+ 	}
+ 
++	if (parsed.bvnc != pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id))
++		drm_warn(drm_dev,
++			 "signed firmware GPU ID %#llx differs from hardware GPU ID %#llx; compatibility is unverified\n",
++			 parsed.bvnc, pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id));
++
+ 	if (parsed.ddk_valid)
+ 		snprintf(ddk, sizeof(ddk), "%u.%u", parsed.ddk_major, parsed.ddk_minor);
+ 
+@@ -1098,16 +1104,28 @@
+ 	if (err)
+ 		return err;
+ 
++	/*
++	 * Bring-up only: pin the module before EL3 can start DMA. Retain every
++	 * GPU mapping until reboot, even if START or a later STOP returns an
++	 * error. A failed probe must remain bound to keep devres alive too.
++	 */
++	if (!laguna->retain_resources) {
++		__module_get(THIS_MODULE);
++		WRITE_ONCE(laguna->retain_resources, true);
++		drm_warn(from_pvr_device(pvr_dev),
++			 "Laguna first-load containment: resources and module retained until reboot\n");
++	}
++	WRITE_ONCE(laguna->fw_running, true);
+ 	err = pvr_laguna_smc_gpu_control(pvr_dev,
+ 					 PVR_LAGUNA_OEM_GPU_CONTROL_START);
+-	if (err)
++	if (err) {
++		pvr_laguna_fw_stop(pvr_dev);
+ 		return err;
++	}
+ 
+-	if (!READ_ONCE(laguna->fw_running))
+-		drm_info(from_pvr_device(pvr_dev),
+-			 "TF-A SMC_OEM_GPU_CONTROL START succeeded\n");
++	drm_info(from_pvr_device(pvr_dev),
++		 "TF-A SMC_OEM_GPU_CONTROL START succeeded\n");
+ 
+-	WRITE_ONCE(laguna->fw_running, true);
+ 	return 0;
+ }
+ 
+@@ -1169,6 +1187,11 @@
+ 	return pvr_dev->laguna && READ_ONCE(pvr_dev->laguna->fw_wedged);
+ }
+ 
++bool pvr_laguna_retain_resources(const struct pvr_device *pvr_dev)
++{
++	return pvr_dev->laguna && READ_ONCE(pvr_dev->laguna->retain_resources);
++}
++
+ bool pvr_laguna_power_is_idle(struct pvr_device *pvr_dev)
+ {
+ 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
+@@ -1220,6 +1243,13 @@
+ 		return;
+ 	}
+ 
++	if (pvr_laguna_retain_resources(pvr_dev)) {
++		pvr_laguna_fw_stop(pvr_dev);
++		WRITE_ONCE(laguna->fw_wedged, true);
++		pvr_device_lost(pvr_dev);
++		return;
++	}
++
+ 	if (!READ_ONCE(pvr_dev->fw_dev.initialised))
+ 		return;
+ 
+@@ -3259,6 +3289,12 @@
+ 		 pvr_cr_read32(pvr_dev, VOLCANIC_CR_SCRATCH0));
+ 	pvr_laguna_dump_fw_state(pvr_dev, "boot-timeout");
+ 
++	/* No retry after an unproven boot, even if STOP reports success. */
++	pvr_laguna_fw_stop(pvr_dev);
++	WRITE_ONCE(laguna->fw_wedged, true);
++	if (pvr_dev->sched_wq && READ_ONCE(pvr_dev->fw_dev.initialised))
++		queue_work(pvr_dev->sched_wq, &laguna->restart_work);
++
+ 	return -ETIMEDOUT;
+ }
+ 
+@@ -3298,6 +3334,8 @@
+ 	}
+ 
+ 	WRITE_ONCE(laguna->fw_running, false);
++	drm_info(from_pvr_device(pvr_dev),
++		 "TF-A SMC_OEM_GPU_CONTROL STOP succeeded\n");
+ 	if (laguna->fwif_sysinit)
+ 		WRITE_ONCE(laguna->fwif_sysinit->firmware_started, 0);
+ 	if (laguna->kccb_ctl) {
+@@ -3388,12 +3426,16 @@
+ 	if (err)
+ 		goto err_destroy_fwif;
+ 
+-	pvr_laguna_fw_wait_boot(pvr_dev);
++	err = pvr_laguna_fw_wait_boot(pvr_dev);
++	if (err)
++		return err;
+ 
+ 	WRITE_ONCE(fw_dev->initialised, true);
+ 	return 0;
+ 
+ err_destroy_fwif:
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return err;
+ 	pvr_laguna_fwif_destroy_structures(pvr_dev);
+ err_remove_secure_rsvd:
+ 	drm_mm_remove_node(&laguna->fw_secure_rsvd);
+@@ -3416,6 +3458,8 @@
+ 
+ 	cancel_work_sync(&laguna->restart_work);
+ 	pvr_laguna_fw_stop(pvr_dev);
++	if (pvr_laguna_retain_resources(pvr_dev))
++		return;
+ 	pvr_laguna_fwif_destroy_structures(pvr_dev);
+ 
+ 	if (drm_mm_node_allocated(&laguna->fw_secure_rsvd))
+
+--- a/drivers/gpu/drm/imagination/pvr_laguna.h	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_laguna.h	2026-12-29 12:29:52.861853118 -0500
+@@ -183,6 +183,8 @@
+ 	bool fw_running;
+ 	bool fw_kccb_ready;
+ 	bool fw_wedged;
++	/* First-load containment: never reclaim GPU resources after START. */
++	bool retain_resources;
+ 
+ 	/* Shared FW heap (gpu_fw@b9f00000 + 2 MiB, 30 MiB pre-mapped by Trusty). */
+ 	void *fw_shared_cpu;
+@@ -276,6 +278,7 @@
+ bool pvr_laguna_fw_ready(const struct pvr_device *pvr_dev);
+ bool pvr_laguna_kccb_ready(const struct pvr_device *pvr_dev);
+ bool pvr_laguna_is_wedged(const struct pvr_device *pvr_dev);
++bool pvr_laguna_retain_resources(const struct pvr_device *pvr_dev);
+ bool pvr_laguna_power_is_idle(struct pvr_device *pvr_dev);
+ bool pvr_laguna_needs_reset(const struct pvr_device *pvr_dev);
+ void pvr_laguna_clear_hwr_flags(struct pvr_device *pvr_dev);
+
+--- a/drivers/gpu/drm/imagination/pvr_power.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_power.c	2026-12-29 12:29:52.862149081 -0500
+@@ -220,7 +220,7 @@
+ 		bool has_active_contexts;
+ 
+ 		mutex_lock(&pvr_dev->queues.lock);
+-		has_active_contexts = list_empty(&pvr_dev->queues.active);
++		has_active_contexts = !list_empty(&pvr_dev->queues.active);
+ 		mutex_unlock(&pvr_dev->queues.lock);
+ 
+ 		if (has_active_contexts) {
+@@ -557,6 +557,12 @@
+ 	bool queues_disabled = false;
+ 	int err;
+ 
++	/* Retained FW objects may outlive their host-side init callback data. */
++	if (pvr_laguna_retain_resources(pvr_dev)) {
++		pvr_laguna_schedule_restart(pvr_dev);
++		return -EIO;
++	}
++
+ 	if (pvr_laguna_is_wedged(pvr_dev))
+ 		return -EIO;
+ 
+
+--- a/drivers/gpu/drm/imagination/pvr_vm.c	2026-12-29 12:17:16.000000000 -0500
++++ b/drivers/gpu/drm/imagination/pvr_vm.c	2026-12-29 12:29:52.862700118 -0500
+@@ -432,8 +432,12 @@
+ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
+ {
+ 	struct pvr_vm_bind_op *ctx = op_ctx;
++	int err;
++
++	if (pvr_laguna_retain_resources(ctx->vm_ctx->pvr_dev))
++		return -EIO;
+ 
+-	int err = pvr_mmu_unmap(ctx->mmu_op_ctx, op->unmap.va->va.addr,
++	err = pvr_mmu_unmap(ctx->mmu_op_ctx, op->unmap.va->va.addr,
+ 				op->unmap.va->va.range);
+ 
+ 	if (err)
+@@ -466,6 +470,9 @@
+ 	u64 va_start = 0, va_range = 0;
+ 	int err;
+ 
++	if (pvr_laguna_retain_resources(ctx->vm_ctx->pvr_dev))
++		return -EIO;
++
+ 	drm_gpuva_op_remap_to_unmap_range(&op->remap, &va_start, &va_range);
+ 	err = pvr_mmu_unmap(ctx->mmu_op_ctx, va_start, va_range);
+ 	if (err)
+@@ -758,6 +765,9 @@
+ 	struct pvr_vm_context *vm_ctx =
+ 		container_of(ref_count, struct pvr_vm_context, ref_count);
+ 
++	if (pvr_laguna_retain_resources(vm_ctx->pvr_dev))
++		return;
++
+ 	if (vm_ctx->fw_mem_ctx_obj)
+ 		pvr_fw_object_destroy(vm_ctx->fw_mem_ctx_obj);
+ 
+@@ -1029,6 +1039,9 @@
+ void
+ pvr_vm_unmap_all(struct pvr_vm_context *vm_ctx)
+ {
++	if (pvr_laguna_retain_resources(vm_ctx->pvr_dev))
++		return;
++
+ 	mutex_lock(&vm_ctx->lock);
+ 
+ 	for (;;) {

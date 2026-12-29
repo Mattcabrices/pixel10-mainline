@@ -1,0 +1,26 @@
+== begin
+asked 3148/800/-, now 3148/800/480 MHz
+== loading the GPU driver
+== setup only
+WARNING: FreePVR is not a conformant Vulkan implementation, testing use only.
+gpu-calc: GPU: PowerVR D-Series DXT-48-1536 (FreePVR — FreeSilicon.org), Vulkan 1.4.368
+gpu-calc: everything is ready, no work submitted
+gpu-calc: finished: OK
+== calculation
+WARNING: FreePVR is not a conformant Vulkan implementation, testing use only.
+gpu-calc: GPU: PowerVR D-Series DXT-48-1536 (FreePVR — FreeSilicon.org), Vulkan 1.4.368
+gpu-calc: the GPU finished after 0.70 ms (0)
+gpu-calc: example: 2654448106 x 3 + 7 = 3668377029
+gpu-calc: 1024 of 1024 answers right, 0 never written, 0 numbers changed that should not have
+gpu-calc: finished: OK
+exit 0
+== problems in the kernel log:
+(end)
+gpu-thermal 32000
+GPU power: suspended
+== end
+[  649.764292] gpu-temp: power on, 9774 ms: ret 0, raw 00000000 00000020 00000000, status 0, value 32
+[  650.184235] gpu-temp: powering off, 98 good and 0 bad answers, CPU 33 C
+[  650.688237] gpu-temp: 34f00000.gpu is asleep
+[  650.688313] gpu-temp: power off again, 0 ms: ret 0, raw fd000000 00000000 00000000, status -3, value 0
+[  650.688325] gpu-temp: finished (0)

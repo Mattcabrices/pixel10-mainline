@@ -1,0 +1,22 @@
+Subject: drm/google: dc9x00: send a frame when the framebuffer is written
+
+The panel keeps its own copy of the image. Without a .dirty hook the fbdev
+emulation never asks for a new frame.
+
+---
+ drivers/gpu/drm/google/lga-dc9x00-drv.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/google/lga-dc9x00-drv.c b/drivers/gpu/drm/google/lga-dc9x00-drv.c
+index 1b1358f59..bcc9325c4 100644
+--- a/drivers/gpu/drm/google/lga-dc9x00-drv.c
++++ b/drivers/gpu/drm/google/lga-dc9x00-drv.c
+@@ -897,7 +897,7 @@ static const struct drm_mode_config_helper_funcs dc9x00_mode_config_helper_funcs
+ };
+ 
+ static const struct drm_mode_config_funcs dc9x00_mode_config_funcs = {
+-	.fb_create = drm_gem_fb_create,
++	.fb_create = drm_gem_fb_create_with_dirty,
+ 	.atomic_check = drm_atomic_helper_check,
+ 	.atomic_commit = drm_atomic_helper_commit,
+ };

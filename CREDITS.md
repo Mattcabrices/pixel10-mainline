@@ -1,0 +1,54 @@
+# Credits
+
+Most of what makes this possible was done by other people. If a credit is wrong
+or missing, please open an issue and it will be fixed.
+
+## The foundations
+
+- **[omamobile/linux-omamobile](https://github.com/omamobile/linux-omamobile)** and its
+  contributors: the Pixel 10 kernel port that everything here runs on.
+  **Derek Ross** maintains omamobile.
+- **Ryan Saari** ([saariuslystoned](https://github.com/saariuslystoned)): the Laguna GPU
+  support in the PowerVR kernel driver, its clock driver and device tree
+  ([linux-omamobile PR 487](https://github.com/omamobile/linux-omamobile/pull/487)), and the
+  FreePVR package for omamobile
+  ([omamobile PR 1455](https://github.com/omamobile/omamobile/pull/1455)).
+- **[FreeSilicon](https://github.com/freesilicon)**: FreePVR, the Vulkan driver that compiles
+  and submits every GPU job here. Not included; `gpu/first-calc/build-driver.sh` builds v0.3.0.
+- **[DominicBoettger](https://github.com/DominicBoettger)**: general PowerVR kernel driver fixes
+  ([linux-omamobile PR 495](https://github.com/omamobile/linux-omamobile/pull/495)).
+- **David Smith**: the BCM4390 Wi-Fi scan fixes our test kernel uses.
+- **Imagination Technologies** and the **Mesa** project: the upstream PowerVR kernel and Vulkan
+  drivers. **The Linux kernel developers**: everything underneath.
+- **Google**: the released Pixel kernel sources and device trees used as a reference.
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** and the **Qwen** team: the AI runtime and model.
+- **libdrm**, **QEMU**, **Alpine Linux** and **Arch Linux**: used to build, rehearse and run the tests.
+
+## Code by others inside this repository
+
+`gpu/normal/normal.patch` includes DominicBoettger's fixes from PR 495, unchanged, in
+`pvr_ccb.c`, `pvr_ccb.h`, `pvr_job.c`, `pvr_queue.c` and `pvr_vm.c`. Only the changes to
+`pvr_laguna.c` and `pvr_power.c` come from this project.
+
+All patches also contain surrounding lines of the original kernel files, which belong to
+their authors.
+
+## AI use
+
+Most code, patches and text here were written by AI models and directed by the repository owner,
+who made the decisions, approved each phone test and handled the phone.
+
+- **Claude**: planning, most test code, patches, builds, checks and phone test runs.
+- **Gemini**: wrote `gpu/normal/gpu-loop.c` and prepared `gpu/normal/normal.patch`. Claude repaired
+  that patch, then built and tested both.
+- **Codex** and other AI tools: research, drafts and reviews.
+
+AI-written code can be wrong in ways that testing misses. The patches carry no `Signed-off-by`
+because they have not been through the human review that line stands for.
+
+## Licenses
+
+- Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change.
+- `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/` and the documents: MIT.
+
+Full texts are in `LICENSES/`. Linked projects have their own licenses.

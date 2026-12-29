@@ -1,0 +1,23 @@
+Subject: mfd: da9188: fix the RTC cell's compatible
+
+The device tree, the binding and the RTC driver use
+"google,lga-da9188-rtc". With another name in the MFD cell the RTC gets no
+of_node and cannot request its CPM mailbox.
+
+---
+ drivers/mfd/da9188-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/mfd/da9188-core.c b/drivers/mfd/da9188-core.c
+index 0255aea9c..82fca2afe 100644
+--- a/drivers/mfd/da9188-core.c
++++ b/drivers/mfd/da9188-core.c
+@@ -31,7 +31,7 @@ static const struct mfd_cell da9188_mfd_cells[] = {
+ 	},
+ 	{
+ 		.name = "da9188-rtc",
+-		.of_compatible = "google,da9188-rtc",
++		.of_compatible = "google,lga-da9188-rtc",
+ 	},
+ };
+ 

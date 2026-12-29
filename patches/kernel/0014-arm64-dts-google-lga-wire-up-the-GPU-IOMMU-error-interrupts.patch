@@ -1,0 +1,57 @@
+Subject: TEST: arm64: dts: google: lga: wire up the GPU IOMMU error interrupts
+
+
+---
+ arch/arm64/boot/dts/exynos/google/lga.dtsi | 35 ++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/google/lga.dtsi b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+index e928a4624..54b888b36 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -2557,10 +2557,45 @@ pcie1: pcie@3c500000 {
+ 			status = "disabled";
+ 		};
+ 
++		gpu_level_gia_3: interrupt-controller@34889000 {
++			compatible = "google,level-gia";
++			interrupt-controller;
++			#interrupt-cells = <1>;
++			reg = <0x0 0x34889000 0x0 0x10>;
++			interrupts = <GIC_SPI 139 IRQ_TYPE_LEVEL_HIGH 0>;
++			power-domains = <&sswrp_gpu_pd>;
++			status = "disabled";
++		};
++
++		gpu_level_gia_11: interrupt-controller@34d02020 {
++			compatible = "google,level-gia";
++			interrupt-controller;
++			interrupt-parent = <&gpu_level_gia_3>;
++			#interrupt-cells = <1>;
++			reg = <0x0 0x34d02020 0x0 0x10>;
++			interrupts = <3>;
++			power-domains = <&sswrp_gpu_pd>;
++			status = "disabled";
++		};
++
++		gpu_pulse_gia_4: interrupt-controller@34d02000 {
++			compatible = "google,pulse-gia";
++			interrupt-controller;
++			interrupt-parent = <&gpu_level_gia_11>;
++			#interrupt-cells = <1>;
++			reg = <0x0 0x34d02000 0x0 0x14>;
++			interrupts = <12>;
++			power-domains = <&sswrp_gpu_pd>;
++			status = "disabled";
++		};
++
+ 		gpu_smmu: iommu@34c00000 {
+ 			compatible = "arm,smmu-v3";
+ 			reg = <0x0 0x34c00000 0x0 0x40000>;
+ 			dma-coherent;
++			interrupts-extended = <&gpu_pulse_gia_4 0>,
++					      <&gpu_pulse_gia_4 2>;
++			interrupt-names = "eventq", "gerror";
+ 			power-domains = <&sswrp_gpu_pd>;
+ 			#iommu-cells = <1>;
+ 			arm,instdata-override;

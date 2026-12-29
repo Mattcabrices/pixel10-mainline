@@ -1,0 +1,28 @@
+Subject: TEST: arm64: dts: google: lga: add the TPU power domain
+
+Copied from the stock device tree. Nothing uses it yet.
+
+Local test build, not for submission.
+
+---
+ arch/arm64/boot/dts/exynos/google/lga.dtsi | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/google/lga.dtsi b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+index f44b8eee8..e928a4624 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -708,6 +708,13 @@ sswrp_gpu_pd: sswrp_gpu_pd {
+ 			#power-domain-cells = <0>;
+ 			sswrp-id = <0x14>;
+ 		};
++
++		sswrp_tpu_pd: sswrp_tpu_pd {
++			#power-domain-cells = <0>;
++			sswrp-id = <0x20>;
++			active-wakeup;
++			no-auto-resume;
++		};
+ 	};
+ 
+ 	cpm_clk: clock-controller {

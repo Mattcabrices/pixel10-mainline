@@ -1,0 +1,18 @@
+== begin
+asked 3148/800/-, now 3148/800/480 MHz
+== loading the GPU driver
+free kB: 15540072
+== test reuse
+gpu-loop: summary: rounds=59317 temp=34000 max_temp=34000 mem_avail_kB=15526176 ms_avg=0.17 ms_min=0.14 ms_max=0.98
+gpu-loop: finished: OK
+free kB: 15526292
+== test churn
+gpu-loop: summary: rounds=21447 temp=34000 max_temp=34000 mem_avail_kB=15526460 ms_avg=0.46 ms_min=0.37 ms_max=6.01
+gpu-loop: finished: OK
+free kB: 15525548
+== test open
+gpu-loop: summary: rounds=603 temp=35000 max_temp=35000 mem_avail_kB=15500552 ms_avg=16.60 ms_min=14.75 ms_max=30.83
+gpu-loop: finished: OK
+free kB: 15505820
+GPU power: suspended
+== end

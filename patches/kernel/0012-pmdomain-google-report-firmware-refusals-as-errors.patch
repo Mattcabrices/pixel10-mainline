@@ -1,0 +1,38 @@
+Subject: TEST: pmdomain: google: report firmware refusals as errors
+
+A refused request returned the firmware status, a positive number.
+pm_runtime_resume_and_get() only treats negative values as errors, so a
+driver could go on to use a block that never got power. Return -EIO.
+
+Local test build, not for submission.
+
+---
+ drivers/pmdomain/google/power_controller_main.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/pmdomain/google/power_controller_main.c b/drivers/pmdomain/google/power_controller_main.c
+index 2364c4475..c5e55223c 100644
+--- a/drivers/pmdomain/google/power_controller_main.c
++++ b/drivers/pmdomain/google/power_controller_main.c
+@@ -402,6 +402,10 @@ static int power_on(struct generic_pm_domain *domain)
+ 	else
+ 		ret = send_mba_mail(pd, true);
+ 
++	/* The firmware's own codes are positive, which runtime PM takes as success. */
++	if (ret > 0)
++		ret = -EIO;
++
+ 	if (!ret)
+ 		pd->state = PD_STATE_ON;
+ 
+@@ -429,6 +433,10 @@ static int power_off(struct generic_pm_domain *domain)
+ 	else
+ 		ret = send_mba_mail(pd, false);
+ 
++	/* The firmware's own codes are positive, which runtime PM takes as success. */
++	if (ret > 0)
++		ret = -EIO;
++
+ 	if (!ret)
+ 		pd->state = PD_STATE_OFF;
+ 

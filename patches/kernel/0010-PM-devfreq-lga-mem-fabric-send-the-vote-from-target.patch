@@ -1,0 +1,166 @@
+Subject: TEST: PM / devfreq: lga-mem-fabric: send the vote from target()
+
+target() only looked up an OPP and reported success, so userspace/set_freq
+and any governor decision changed nothing. Only a PM QoS change reached the
+hardware, through a separate notifier.
+
+Send the minimum vote from target() and return its error. The devfreq core
+already calls target() after a QoS change, so drop the driver own minimum
+notifier. Skip the mailbox call when the level is unchanged.
+
+Local test build, not for submission.
+
+---
+ drivers/devfreq/Kconfig                 |  1 +
+ drivers/devfreq/google-lga-mem-fabric.c | 69 ++++++++++++---------------------
+ 2 files changed, 26 insertions(+), 44 deletions(-)
+
+diff --git a/drivers/devfreq/Kconfig b/drivers/devfreq/Kconfig
+index f3df851fa..cfc758d74 100644
+--- a/drivers/devfreq/Kconfig
++++ b/drivers/devfreq/Kconfig
+@@ -105,6 +105,7 @@ config ARM_GOOGLE_LGA_MEM_FABRIC_DEVFREQ
+ 	tristate "Google Laguna memory fabric DEVFREQ Driver"
+ 	depends on ARCH_EXYNOS || COMPILE_TEST
+ 	depends on GOOGLE_MBA_CPM_INTERFACE
++	select DEVFREQ_GOV_POWERSAVE
+ 	select DEVFREQ_GOV_USERSPACE
+ 	help
+ 	  This adds a DEVFREQ driver for the Google Tensor G5 (Laguna) memory
+diff --git a/drivers/devfreq/google-lga-mem-fabric.c b/drivers/devfreq/google-lga-mem-fabric.c
+index 2fb8cb488..aaf618e4a 100644
+--- a/drivers/devfreq/google-lga-mem-fabric.c
++++ b/drivers/devfreq/google-lga-mem-fabric.c
+@@ -84,7 +84,6 @@ struct lga_mem_fabric {
+ 	struct cpm_iface_client *client;
+ 	struct devfreq *devfreq;
+ 	struct devfreq_dev_profile profile;
+-	struct notifier_block nb_min;
+ 	struct notifier_block nb_max;
+ 
+ 	const char *domain_name;
+@@ -100,6 +99,7 @@ struct lga_mem_fabric {
+ 	unsigned long max_rate;
+ 	u8 min_opp_level;
+ 	u8 max_opp_level;
++	int voted_level;		/* last accepted min vote, -1 if none */
+ };
+ 
+ /* Maps LPCM IDs 0x08..0x0d (fabhbw, memss, fabmed, fabrt, fabstby, fabsyss). */
+@@ -311,46 +311,39 @@ static int lga_mem_fabric_get_cur_freq(struct device *dev, unsigned long *freq)
+ 	return 0;
+ }
+ 
++/*
++ * CPM picks the real frequency from every master's votes, so the target is
++ * sent as this driver's minimum. The devfreq core has already applied the PM
++ * QoS limits and holds devfreq->lock, which also protects voted_level.
++ */
+ static int lga_mem_fabric_target(struct device *dev, unsigned long *freq,
+ 				 u32 flags)
+ {
++	struct lga_mem_fabric *fab = dev_get_drvdata(dev);
+ 	struct dev_pm_opp *opp;
++	unsigned int level;
++	int ret;
+ 
+ 	opp = devfreq_recommended_opp(dev, freq, flags);
+ 	if (IS_ERR(opp))
+ 		return PTR_ERR(opp);
+ 
+ 	*freq = dev_pm_opp_get_freq(opp);
++	level = dev_pm_opp_get_level(opp);
+ 	dev_pm_opp_put(opp);
+-	return 0;
+-}
+-
+-static int lga_mem_fabric_qos_min_notify(struct notifier_block *nb,
+-					 unsigned long val, void *v)
+-{
+-	struct lga_mem_fabric *fab =
+-		container_of(nb, struct lga_mem_fabric, nb_min);
+-	struct dev_pm_opp *opp;
+-	unsigned long freq_hz;
+-	s32 qos_khz;
+-	u32 level;
+ 
+-	qos_khz = dev_pm_qos_read_value(fab->dev, DEV_PM_QOS_MIN_FREQUENCY);
+-	if (qos_khz < 0)
+-		return NOTIFY_OK;
++	if (fab->voted_level == level)
++		return 0;
+ 
+-	freq_hz = clamp_t(unsigned long, (unsigned long)qos_khz * 1000UL,
+-			  fab->min_rate, fab->max_rate);
+-	opp = dev_pm_opp_find_freq_ceil(fab->dev, &freq_hz);
+-	if (IS_ERR(opp)) {
+-		level = fab->max_opp_level;
+-	} else {
+-		level = dev_pm_opp_get_level(opp);
+-		dev_pm_opp_put(opp);
++	ret = lga_mem_fabric_send_mipm(fab, fab->min_cmd, level);
++	if (ret) {
++		/* CPM's state is unknown now, so always send the next vote. */
++		fab->voted_level = -1;
++		return ret;
+ 	}
+ 
+-	lga_mem_fabric_send_mipm(fab, fab->min_cmd, level);
+-	return NOTIFY_OK;
++	fab->voted_level = level;
++	return 0;
+ }
+ 
+ static int lga_mem_fabric_qos_max_notify(struct notifier_block *nb,
+@@ -395,14 +388,6 @@ static void lga_mem_fabric_remove_opps(void *data)
+ 	dev_pm_opp_remove_all_dynamic(data);
+ }
+ 
+-static void lga_mem_fabric_remove_min_nb(void *data)
+-{
+-	struct lga_mem_fabric *fab = data;
+-
+-	dev_pm_qos_remove_notifier(fab->dev, &fab->nb_min,
+-				   DEV_PM_QOS_MIN_FREQUENCY);
+-}
+-
+ static void lga_mem_fabric_remove_max_nb(void *data)
+ {
+ 	struct lga_mem_fabric *fab = data;
+@@ -446,6 +431,7 @@ static int lga_mem_fabric_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	fab->dev = dev;
++	fab->voted_level = -1;
+ 	platform_set_drvdata(pdev, fab);
+ 
+ 	ret = of_property_read_string(dev->of_node, "google,domain-name",
+@@ -505,16 +491,6 @@ static int lga_mem_fabric_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	fab->nb_min.notifier_call = lga_mem_fabric_qos_min_notify;
+-	ret = dev_pm_qos_add_notifier(dev, &fab->nb_min,
+-				      DEV_PM_QOS_MIN_FREQUENCY);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to add min QoS notifier\n");
+-
+-	ret = devm_add_action_or_reset(dev, lga_mem_fabric_remove_min_nb, fab);
+-	if (ret)
+-		return ret;
+-
+ 	fab->nb_max.notifier_call = lga_mem_fabric_qos_max_notify;
+ 	ret = dev_pm_qos_add_notifier(dev, &fab->nb_max,
+ 				      DEV_PM_QOS_MAX_FREQUENCY);
+@@ -533,6 +509,11 @@ static int lga_mem_fabric_probe(struct platform_device *pdev)
+ 	fab->profile.target = lga_mem_fabric_target;
+ 	fab->profile.get_cur_freq = lga_mem_fabric_get_cur_freq;
+ 
++	/*
++	 * The userspace governor sends nothing until a limit changes. That keeps
++	 * the bootloader's frequency until the display has voted, while the
++	 * powersave governor would drop to the lowest OPP right here.
++	 */
+ 	fab->devfreq = devm_devfreq_add_device(dev, &fab->profile,
+ 					       DEVFREQ_GOV_USERSPACE, NULL);
+ 	if (IS_ERR(fab->devfreq))

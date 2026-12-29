@@ -1,0 +1,37 @@
+Subject: arm64: dts: google: lga: reserve the TPU firmware and fence memory
+
+The TPU firmware image is loaded at 0x9fc00000 and locked by the security
+processor, so the kernel must never hand that memory out. The two inter-IP
+fence tables are at fixed addresses as well. Addresses and sizes are from
+the vendor device tree.
+
+---
+ arch/arm64/boot/dts/exynos/google/lga.dtsi | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/exynos/google/lga.dtsi b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+index 48a0d7de9..f44b8eee8 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -137,6 +137,21 @@ xhci_dma_dram@97000000 {
+ 			no-map;
+ 		};
+ 
++		tpu_fw_reserved: tpu-fw@9fc00000 {
++			reg = <0x0 0x9fc00000 0x0 0x1400000>;
++			no-map;
++		};
++
++		iif_wait_table_reserved: iif-wait-table@a1360000 {
++			reg = <0x0 0xa1360000 0x0 0x20000>;
++			no-map;
++		};
++
++		iif_signal_table_reserved: iif-signal-table@a1380000 {
++			reg = <0x0 0xa1380000 0x0 0x20000>;
++			no-map;
++		};
++
+ 		gsa_reserved_log: gsa_reserved_log@a61b0000 {
+ 			reg = <0x0 0xa61b0000 0x0 0x4000>;
+ 			no-map;

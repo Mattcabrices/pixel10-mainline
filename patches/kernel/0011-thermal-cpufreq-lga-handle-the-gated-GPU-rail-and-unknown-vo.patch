@@ -1,0 +1,70 @@
+Subject: TEST: thermal, cpufreq: lga: handle the gated GPU rail and unknown voltages
+
+The GPU sensor returns status -3 while its rail is off. The thermal core
+then gives up and disables the zone, with its critical trip. Report an
+invalid temperature instead, as for the other gated rails.
+
+CPM reports 0x3fff for every CPU voltage. Treat it as unknown.
+
+Local test build, not for submission.
+
+---
+ drivers/cpufreq/google-lga-cpufreq.c    |  4 +++-
+ drivers/thermal/google/google_lga_tmu.c | 10 +++++++---
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/cpufreq/google-lga-cpufreq.c b/drivers/cpufreq/google-lga-cpufreq.c
+index 03e942dcf..4a9dd53ca 100644
+--- a/drivers/cpufreq/google-lga-cpufreq.c
++++ b/drivers/cpufreq/google-lga-cpufreq.c
+@@ -50,6 +50,7 @@
+ #define LGA_OPP_FREQ_MASK		GENMASK(13, 0)
+ #define LGA_OPP_ENABLE_BIT		BIT(14)
+ #define LGA_OPP_VOLT_MASK		GENMASK(29, 16)
++#define LGA_OPP_VOLT_SENTINEL		0x3fffU
+ #define LGA_OPP_VALID_BIT		BIT(30)
+ #define LGA_OPP_FLAGS_MASK		(LGA_OPP_ENABLE_BIT | LGA_OPP_VALID_BIT)
+ 
+@@ -147,7 +148,8 @@ static int lga_cpufreq_query_domain_opps(struct device *dev,
+ 
+ 			opp = &dom->opps[dom->nr_opps++];
+ 			opp->freq_khz = freq_mhz * 1000U;
+-			opp->u_volt = volt_mv * 1000U;
++			opp->u_volt = volt_mv == LGA_OPP_VOLT_SENTINEL ?
++				      0 : volt_mv * 1000U;
+ 			opp->level = pair + slot;
+ 			opp->disabled = (raw & LGA_OPP_FLAGS_MASK) == LGA_OPP_VALID_BIT;
+ 			if (!opp->disabled)
+diff --git a/drivers/thermal/google/google_lga_tmu.c b/drivers/thermal/google/google_lga_tmu.c
+index 53ecbd8f8..fe952288a 100644
+--- a/drivers/thermal/google/google_lga_tmu.c
++++ b/drivers/thermal/google/google_lga_tmu.c
+@@ -29,6 +29,7 @@
+ 
+ #define LGA_TMU_RESP_STATUS_MASK	GENMASK(31, 24)
+ #define LGA_TMU_RESP_TEMP_MASK		GENMASK(7, 0)
++#define LGA_TMU_STATUS_RAIL_OFF		(-3)
+ 
+ struct lga_tmu;
+ 
+@@ -71,14 +72,17 @@ static int lga_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Signed 8-bit CPM firmware status in bits [31:24]; -ENODATA if rail gated */
++	/*
++	 * Signed 8-bit CPM firmware status in bits [31:24]. It is not a Linux
++	 * errno: a gated rail gives -ENODATA, or -3 for the GPU on mustang.
++	 */
+ 	status = (s8)FIELD_GET(LGA_TMU_RESP_STATUS_MASK, resp_msg.payload[0]);
+-	if (status == -ENODATA) {
++	if (status == -ENODATA || status == LGA_TMU_STATUS_RAIL_OFF) {
+ 		*temp = THERMAL_TEMP_INVALID;
+ 		return 0;
+ 	}
+ 	if (status)
+-		return status < 0 ? status : -EIO;
++		return -EIO;
+ 
+ 	*temp = FIELD_GET(LGA_TMU_RESP_TEMP_MASK, resp_msg.payload[1]) * 1000;
+ 	return 0;

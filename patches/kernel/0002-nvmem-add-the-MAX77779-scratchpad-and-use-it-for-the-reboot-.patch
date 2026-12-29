@@ -1,0 +1,327 @@
+Subject: nvmem: add the MAX77779 scratchpad and use it for the reboot mode on mustang
+
+
+---
+ .../bindings/nvmem/maxim,max77779-nvmem-spmi.yaml  |  57 +++++++++
+ arch/arm64/boot/dts/exynos/google/lga-mustang.dts  |  17 +++
+ arch/arm64/boot/dts/exynos/google/lga.dtsi         |  16 +++
+ drivers/nvmem/Kconfig                              |  11 ++
+ drivers/nvmem/Makefile                             |   2 +
+ drivers/nvmem/max77779-nvmem.c                     | 142 +++++++++++++++++++++
+ 6 files changed, 245 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/nvmem/maxim,max77779-nvmem-spmi.yaml b/Documentation/devicetree/bindings/nvmem/maxim,max77779-nvmem-spmi.yaml
+new file mode 100644
+index 000000000..eb9c14aa3
+--- /dev/null
++++ b/Documentation/devicetree/bindings/nvmem/maxim,max77779-nvmem-spmi.yaml
+@@ -0,0 +1,57 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/nvmem/maxim,max77779-nvmem-spmi.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Maxim Integrated MAX77779 Scratchpad
++
++maintainers:
++  - TODO Submitter <todo@example.com>
++
++description:
++  The MAX77779 PMIC has a scratchpad that keeps its contents across a restart.
++  Software can use it to pass information, such as a reboot mode, to the
++  bootloader. It is a separate device on the SPMI bus.
++
++properties:
++  compatible:
++    const: maxim,max77779-nvmem-spmi
++
++  reg:
++    maxItems: 1
++
++  wp-gpios: false
++
++required:
++  - compatible
++  - reg
++
++allOf:
++  - $ref: nvmem.yaml#
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/spmi/spmi.h>
++
++    spmi {
++        #address-cells = <2>;
++        #size-cells = <0>;
++
++        nvmem@1 {
++            compatible = "maxim,max77779-nvmem-spmi";
++            reg = <0x1 SPMI_USID>;
++
++            nvmem-layout {
++                compatible = "fixed-layout";
++                #address-cells = <1>;
++                #size-cells = <1>;
++
++                reboot-mode@0 {
++                    reg = <0x0 0x4>;
++                };
++            };
++        };
++    };
+diff --git a/arch/arm64/boot/dts/exynos/google/lga-mustang.dts b/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
+index 7a6c791f2..e668f15a4 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
++++ b/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
+@@ -14,6 +14,15 @@ / {
+ 	chosen {
+ 		bootargs = "earlycon=uart8250,mmio32,0xdb62000 console=ttyS0,115200n8 keep_bootcon clk_ignore_unused pd_ignore_unused";
+ 	};
++
++	reboot-mode {
++		compatible = "nvmem-reboot-mode";
++		nvmem-cells = <&nvmem_reboot_mode>;
++		nvmem-cell-names = "reboot-mode";
++		mode-bootloader = <0x800000fc>;
++		mode-fastboot = <0x800000fa>;
++		mode-recovery = <0x800000ff>;
++	};
+ };
+ 
+ &amb_smmu {
+@@ -28,6 +37,10 @@ &cpuacc_pulse_gia {
+ 	status = "okay";
+ };
+ 
++&da9188_rtc {
++	status = "okay";
++};
++
+ &gpio_keys {
+ 	status = "okay";
+ };
+@@ -142,6 +155,10 @@ &max77779_tcpc {
+ 	status = "disabled";
+ };
+ 
++&max77779_nvmem {
++	status = "okay";
++};
++
+ &max77779_fg {
+ 	status = "okay";
+ };
+diff --git a/arch/arm64/boot/dts/exynos/google/lga.dtsi b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+index bab44eceb..c756dc4e2 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -2320,6 +2320,22 @@ spmi0: spmi@53f1000 {
+ 			#size-cells = <0>;
+ 			status = "disabled";
+ 
++			max77779_nvmem: nvmem@1 {
++				compatible = "maxim,max77779-nvmem-spmi";
++				reg = <0x1 SPMI_USID>;
++				status = "disabled";
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					nvmem_reboot_mode: reboot-mode@0 {
++						reg = <0x0 0x4>;
++					};
++				};
++			};
++
+ 			max77779_pmic: pmic@f {
+ 				compatible = "maxim,max77779-pmic-spmi";
+ 				reg = <0xf SPMI_USID>;
+diff --git a/drivers/nvmem/Kconfig b/drivers/nvmem/Kconfig
+index c36c2a4c2..d1100f9e5 100644
+--- a/drivers/nvmem/Kconfig
++++ b/drivers/nvmem/Kconfig
+@@ -290,6 +290,17 @@ config NVMEM_MAX77759
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called nvmem-max77759.
+ 
++config NVMEM_MAX77779
++	tristate "Maxim Integrated MAX77779 scratchpad support"
++	depends on SPMI
++	help
++	  Say Y here to include support for the scratchpad found in Maxim
++	  Integrated MAX77779 PMICs attached over SPMI. It keeps its contents
++	  across a restart, so it can pass a reboot mode to the bootloader.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called nvmem-max77779.
++
+ config NVMEM_MESON_EFUSE
+ 	tristate "Amlogic Meson GX eFuse Support"
+ 	depends on (ARCH_MESON || COMPILE_TEST) && MESON_SM
+diff --git a/drivers/nvmem/Makefile b/drivers/nvmem/Makefile
+index 2bbfb9ff1..7d936d2b4 100644
+--- a/drivers/nvmem/Makefile
++++ b/drivers/nvmem/Makefile
+@@ -47,6 +47,8 @@ obj-$(CONFIG_NVMEM_LPC18XX_OTP)		+= nvmem_lpc18xx_otp.o
+ nvmem_lpc18xx_otp-y			:= lpc18xx_otp.o
+ obj-$(CONFIG_NVMEM_MAX77759)		+= nvmem-max77759.o
+ nvmem-max77759-y			:= max77759-nvmem.o
++obj-$(CONFIG_NVMEM_MAX77779)		+= nvmem-max77779.o
++nvmem-max77779-y			:= max77779-nvmem.o
+ obj-$(CONFIG_NVMEM_MESON_EFUSE)		+= nvmem_meson_efuse.o
+ nvmem_meson_efuse-y			:= meson-efuse.o
+ obj-$(CONFIG_NVMEM_MESON_MX_EFUSE)	+= nvmem_meson_mx_efuse.o
+diff --git a/drivers/nvmem/max77779-nvmem.c b/drivers/nvmem/max77779-nvmem.c
+new file mode 100644
+index 000000000..e83b46ed5
+--- /dev/null
++++ b/drivers/nvmem/max77779-nvmem.c
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * NVMEM driver for the scratchpad of the Maxim MAX77779 PMIC (SPMI)
++ *
++ * The scratchpad keeps its contents across a restart. On Google Tensor
++ * devices the OS uses it to pass a reboot mode to the bootloader.
++ *
++ * It is reached through a window of 16-bit registers, one register address
++ * per two bytes. Only the first page is exposed.
++ */
++
++#include <linux/cleanup.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/nvmem-provider.h>
++#include <linux/spmi.h>
++
++#define MAX77779_SP_PAGE_CTRL	0x70
++#define MAX77779_SP_DATA	0x80
++#define MAX77779_SP_PAGE_SIZE	256
++#define MAX77779_SP_WORD	2
++/* Longest SPMI extended register access */
++#define MAX77779_SP_MAX_XFER	16
++
++struct max77779_nvmem {
++	struct spmi_device *sdev;
++	struct mutex lock;	/* keeps the page selected during an access */
++};
++
++static int max77779_nvmem_select_page(struct max77779_nvmem *nvmem)
++{
++	static const u8 page[MAX77779_SP_WORD];
++
++	return spmi_ext_register_write(nvmem->sdev, MAX77779_SP_PAGE_CTRL,
++				       page, sizeof(page));
++}
++
++static int max77779_nvmem_read(void *priv, unsigned int offset, void *val,
++			       size_t bytes)
++{
++	struct max77779_nvmem *nvmem = priv;
++	u8 *buf = val;
++	int ret;
++
++	guard(mutex)(&nvmem->lock);
++
++	ret = max77779_nvmem_select_page(nvmem);
++	while (!ret && bytes) {
++		size_t len = min_t(size_t, bytes, MAX77779_SP_MAX_XFER);
++
++		ret = spmi_ext_register_read(nvmem->sdev,
++					     MAX77779_SP_DATA +
++					     offset / MAX77779_SP_WORD,
++					     buf, len);
++		offset += len;
++		buf += len;
++		bytes -= len;
++	}
++
++	return ret;
++}
++
++static int max77779_nvmem_write(void *priv, unsigned int offset, void *val,
++				size_t bytes)
++{
++	struct max77779_nvmem *nvmem = priv;
++	const u8 *buf = val;
++	int ret;
++
++	guard(mutex)(&nvmem->lock);
++
++	ret = max77779_nvmem_select_page(nvmem);
++	while (!ret && bytes) {
++		size_t len = min_t(size_t, bytes, MAX77779_SP_MAX_XFER);
++
++		ret = spmi_ext_register_write(nvmem->sdev,
++					      MAX77779_SP_DATA +
++					      offset / MAX77779_SP_WORD,
++					      buf, len);
++		offset += len;
++		buf += len;
++		bytes -= len;
++	}
++
++	return ret;
++}
++
++static int max77779_nvmem_probe(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct nvmem_config config = {
++		.dev = dev,
++		.name = "max77779-nvmem",
++		.id = NVMEM_DEVID_NONE,
++		.owner = THIS_MODULE,
++		.type = NVMEM_TYPE_BATTERY_BACKED,
++		.root_only = true,
++		.ignore_wp = true,
++		.size = MAX77779_SP_PAGE_SIZE,
++		.word_size = MAX77779_SP_WORD,
++		.stride = MAX77779_SP_WORD,
++		.reg_read = max77779_nvmem_read,
++		.reg_write = max77779_nvmem_write,
++	};
++	struct max77779_nvmem *nvmem;
++	int ret;
++
++	nvmem = devm_kzalloc(dev, sizeof(*nvmem), GFP_KERNEL);
++	if (!nvmem)
++		return -ENOMEM;
++
++	nvmem->sdev = sdev;
++	ret = devm_mutex_init(dev, &nvmem->lock);
++	if (ret)
++		return ret;
++
++	config.priv = nvmem;
++
++	return PTR_ERR_OR_ZERO(devm_nvmem_register(dev, &config));
++}
++
++static const struct of_device_id max77779_nvmem_of_match[] = {
++	{ .compatible = "maxim,max77779-nvmem-spmi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, max77779_nvmem_of_match);
++
++static struct spmi_driver max77779_nvmem_driver = {
++	.driver = {
++		.name = "max77779-nvmem",
++		.of_match_table = max77779_nvmem_of_match,
++	},
++	.probe = max77779_nvmem_probe,
++};
++module_spmi_driver(max77779_nvmem_driver);
++
++MODULE_DESCRIPTION("NVMEM driver for the Maxim MAX77779 scratchpad");
++MODULE_LICENSE("GPL");

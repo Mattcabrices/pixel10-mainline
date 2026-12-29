@@ -1,0 +1,22 @@
+Subject: TEST: cpuidle: psci: start with the idle states off
+
+
+---
+ drivers/cpuidle/cpuidle-psci.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index b250d0dde..923cb05d5 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -400,6 +400,10 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
+ 	if (ret <= 0)
+ 		return ret ? : -ENODEV;
+ 
++	/* TEST: start with every state but WFI off, enable them through sysfs */
++	for (int i = 1; i <= ret; i++)
++		drv->states[i].flags |= CPUIDLE_FLAG_OFF;
++
+ 	/*
+ 	 * Initialize PSCI idle states.
+ 	 */

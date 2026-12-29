@@ -1,0 +1,57 @@
+Subject: TEST: rtc: da9188-lga: do not write to the clock at probe
+
+
+---
+ drivers/rtc/rtc-da9188-lga.c | 27 ++++++---------------------
+ 1 file changed, 6 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/rtc/rtc-da9188-lga.c b/drivers/rtc/rtc-da9188-lga.c
+index c865bd9ac..007e482af 100644
+--- a/drivers/rtc/rtc-da9188-lga.c
++++ b/drivers/rtc/rtc-da9188-lga.c
+@@ -146,29 +146,11 @@ static irqreturn_t da9188_rtc_irq_handler(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static int da9188_rtc_ensure_valid_nonce(struct da9188_rtc *priv)
+-{
+-	struct da9188_mbox_data data = {};
+-	int ret;
+-
+-	ret = da9188_rtc_mb_cmd(priv, DA9188_RTC_CMD_GET_IS_NONCE_VALID,
+-				NULL, &data);
+-	if (ret || data.data[0])
+-		return ret;
+-
+-	data.data[0] = 0;
+-	ret = da9188_rtc_mb_cmd(priv, DA9188_RTC_CMD_SET_TIME, &data, NULL);
+-	if (ret)
+-		return ret;
+-
+-	return da9188_rtc_mb_cmd(priv, DA9188_RTC_CMD_SET_NONCE_TO_VALID,
+-				 NULL, NULL);
+-}
+-
+ static int da9188_rtc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct da9188_rtc *priv;
++	struct da9188_mbox_data data = {};
+ 	int irq, ret;
+ 
+ 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+@@ -184,9 +166,12 @@ static int da9188_rtc_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = da9188_rtc_ensure_valid_nonce(priv);
++	/* TEST: only look, da9188_rtc_ensure_valid_nonce() may reset the clock */
++	ret = da9188_rtc_mb_cmd(priv, DA9188_RTC_CMD_GET_IS_NONCE_VALID, NULL,
++				&data);
++	dev_info(dev, "TEST nonce read %d, valid %u\n", ret, data.data[0]);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "failed to initialize RTC nonce\n");
++		return ret;
+ 
+ 	priv->rtc = devm_rtc_allocate_device(dev);
+ 	if (IS_ERR(priv->rtc))
