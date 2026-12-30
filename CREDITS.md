@@ -63,7 +63,7 @@ who made the decisions, approved each phone test and handled the phone.
 - **Grok**: wrote `bluetooth/bt_uart_on.c` and `bluetooth/bt_nodes_on.c`, and drew the pictures in `screenshots/`. Claude
   reviewed and tested the modules, added failure handling to the second, and relabeled the heat chart.
 - **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
-- **DeepSeek**: ported the TPU driver to this kernel and reviewed it. **Codex** added the GSA calls and most of the later fixes.
+- **TPU driver**: ported to this kernel and reviewed with AI. **Codex** added the GSA calls and most of the later fixes.
   Claude wrote the device tree nodes and test modules, fixed a deadlock, built it all and ran the phone tests.
 - Other AI tools: research, drafts and reviews.
 
