@@ -63,6 +63,20 @@ are not a GPU benchmark.
 **Open question:** free memory dropped by about 20 MB during `open`. It may be a
 small leak and is not explained yet.
 
+## This phone also has to be an Android phone
+
+It is a backup phone and goes back to Android from time to time, mostly for travel. So:
+
+- **Battery: Linux stops charging at 60%.** Without this, the charger as the bootloader leaves it keeps the battery near 88%
+  at a high voltage for as long as the cable is in, which ages it. `power/charge_limit.c` is a stopgap until the full
+  charger driver can be used. It does not drain the battery, must be loaded after each start for now, and is meant
+  to put normal charging back at restart. Tested: charging current goes from about 200 mA to 0, and USB power stays on.
+- **Android stays untouched on slot A.** Linux uses only slot B and the data partition.
+- **The two cannot share data.** Linux has formatted the data partition, so going back to Android means erasing it,
+  and Linux's files have to be copied off first and set up again afterwards.
+- **An Android system update writes to the other slot** and would replace Linux there.
+- **Lock the bootloader again only with complete stock images on the phone.**
+
 ## What is here
 
 | Path | What it is |
@@ -77,6 +91,7 @@ small leak and is not explained yet.
 | `ai/pulse/` | A status card program written by Qwen on the phone itself, and the picture it made |
 | `bluetooth/` | Test module and scan tool for the Bluetooth bring-up, with results so far |
 | `screenshots/` | Two photos of the phone. The others are pictures made from the logs |
+| `power/` | Stops charging at a chosen battery level |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
 | `logs/` | Output of the GPU compute runs and the speed and heat tests |
 

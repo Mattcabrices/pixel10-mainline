@@ -66,6 +66,10 @@
 !/bluetooth/bt_nodes_on.c
 !/bluetooth/bt_uart_on.c
 
+!/power/
+/power/*
+!/power/charge_limit.c
+
 !/screenshots/
 /screenshots/*
 !/screenshots/pulse-card.png
@@ -79,6 +83,7 @@
 /tools/*
 !/tools/phone-ssh.sh
 !/tools/live-log.sh
+!/tools/charge-limit.sh
 !/tools/phone-run.ps1
 !/tools/phone-shell.ps1
 !/tools/qwen.ps1
