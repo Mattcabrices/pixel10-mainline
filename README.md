@@ -4,13 +4,21 @@ Test programs, small kernel patches and results from getting more of a Google
 Pixel 10 Pro XL (`mustang`, Tensor G5 / `laguna`) working on mainline Linux,
 starting with the GPU.
 
+<img src="screenshots/phone-linux.jpg" width="420" alt="Pixel 10 Pro XL lying on a ThinkPad keyboard, showing the Linux 7.3-rc6 boot console">
+
+*The phone running this kernel. Every partition is set read-only at start.*
+
+![Status card: Pixel 10 Pro XL on mainline Linux, kernel 7.3.0, memory 16%, battery 88%, and temperatures](screenshots/pulse-card.png)
+
+*Made by a program that Qwen wrote, compiled and ran on the phone itself.*
+
 **This is experimental work in progress, not an installable port.** The base
 port is [omamobile's](https://github.com/omamobile/linux-omamobile), and the
 Vulkan driver is [FreePVR](https://github.com/freesilicon/mesa). See
 [CREDITS.md](CREDITS.md) for who did what, including how much of this was
 written by AI.
 
-## Results so far (2026-12-29, one phone, Linux 7.3-rc6 based)
+## Results so far (2026-12-30, one phone, Linux 7.3-rc6 based)
 
 | Part | State |
 |---|---|
@@ -22,12 +30,25 @@ written by AI.
 | Local AI on the CPU | Qwen4 35B (2-bit) as a coding assistant with file, command and web tools: about 5 tokens/s writing when hot, with no heat pauses. Qwen3.5-4B Q4_0: about 57 tokens/s reading, 10 writing |
 | Storage, Wi-Fi with SSH | Work. Wi-Fi needs a small heartbeat to stay reachable |
 | Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
-| Bluetooth | **Does not work yet.** The chip has not answered a command. See `bluetooth/` |
+| Bluetooth | **Works in a test:** BCM4390B1 over its direct serial port, firmware loaded, classic and low energy scans find devices, survives a full power cycle. Switched on by hand. Pairing and sound not tested. See `bluetooth/` |
 | GPU AI | Correct answers, but slower than the CPU |
 | GPU drawing, heavy load, heat | **Not tested** |
 | TPU | Runs a small model (Qwen2.5 1.5B, 8-bit) in tests. Not included here yet |
 
-### Repeat test, 10 seconds per mode
+### Talking to the AI on the phone
+
+<img src="screenshots/phone-qwen.jpg" width="640" alt="A chat with Qwen in a laptop terminal, with the phone that runs the model in front of the screen">
+
+*The 35B model runs on the phone. The laptop only shows the chat: here 6.5 tokens/s writing.
+The model is squeezed to 2 bits and gets facts wrong, including some about Oasis.*
+
+### Heat: slowing down instead of pausing
+
+![Bar chart. Pausing when hot: 4.17 and 4.40 tokens per second. Fixed 1670 MHz: 4.67 and 4.69. Throttling: 5.09 and 5.09, with no pauses](screenshots/heat-control.png)
+
+### GPU repeat test, 10 seconds per mode
+
+![GPU repeat test output, rendered from the log: reuse, churn and open all finished OK](screenshots/gpu-test.png)
 
 | Mode | Rounds | Average per round |
 |---|---:|---:|
@@ -55,6 +76,7 @@ small leak and is not explained yet.
 | `ai/harness/` | The coding assistant: chat program for the PC, and the locked room its commands run in on the phone |
 | `ai/pulse/` | A status card program written by Qwen on the phone itself, and the picture it made |
 | `bluetooth/` | Test module and scan tool for the Bluetooth bring-up, with results so far |
+| `screenshots/` | Two photos of the phone. The others are pictures made from the logs |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
 | `logs/` | Output of the GPU compute runs and the speed and heat tests |
 

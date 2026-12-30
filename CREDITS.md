@@ -15,9 +15,23 @@ or missing, please open an issue and it will be fixed.
   ([omamobile PR 1455](https://github.com/omamobile/omamobile/pull/1455)).
 - **[FreeSilicon](https://github.com/freesilicon)**: FreePVR, the Vulkan driver that compiles
   and submits every GPU job here. Not included; `gpu/first-calc/build-driver.sh` builds v0.3.0.
+- **[FreeTPU](https://github.com/freesilicon/freetpu)** (Apache-2.0), by Ryan Saari with contributions from
+  [Thr45hx](https://github.com/Thr45hx) and [smoky-agent](https://github.com/smoky-agent): the open TPU runtime that
+  made our first TPU calculation and TPU model run possible. Not included here.
+- **Ryan Saari's [llama.cpp discussion 33550](https://github.com/ggml-org/llama.cpp/discussions/33550)**: the TPU
+  backend, and the Pixel 10 benchmarks we measured ourselves against. Thanks also to
+  [taronaeo](https://github.com/taronaeo), who is guiding that work towards llama.cpp.
+- **Bluetooth**: the direct serial port, the DA9188 power lines and the BCM4390 match we use are Ryan Saari's. They build on
+  `hci_bcm` work by [W4HO-ham](https://github.com/W4HO-ham) (the power latch) and saiththerobo (the power-on delay).
+  David Smith ([davidsilvasmith](https://github.com/davidsilvasmith)) did the same chip in
+  [linux-omamobile PR 386](https://github.com/omamobile/linux-omamobile/pull/386).
+- **Everyone else with work in the Google device code of our kernel tree**: Brett-Michael Green, Lef, Alejandro Garcia,
+  DarekM, boozedog, Ángel René, Chris Gray, Preston Corless, Robin, Magnus Eickhoff, Jean-Paul Florencio, Logan Night,
+  Colin Lundholm, voidetnox, Simon Schubert, marksikorsky, PeterXMR, Josip Bilać, Garrett Lindquist and Adrian Schupp.
+  This list comes from a partial history, so it may miss people.
 - **[DominicBoettger](https://github.com/DominicBoettger)**: general PowerVR kernel driver fixes
   ([linux-omamobile PR 495](https://github.com/omamobile/linux-omamobile/pull/495)).
-- **David Smith**: the BCM4390 Wi-Fi scan fixes our test kernel uses.
+- **David Smith** ([davidsilvasmith](https://github.com/davidsilvasmith)): the BCM4390 Wi-Fi scan fixes our test kernel uses.
 - **Imagination Technologies** and the **Mesa** project: the upstream PowerVR kernel and Vulkan
   drivers. **The Linux kernel developers**: everything underneath.
 - **Google**: the released Pixel kernel sources and device trees used as a reference.
@@ -41,7 +55,8 @@ who made the decisions, approved each phone test and handled the phone.
 - **Claude**: planning, most test code, patches, builds, checks and phone test runs.
 - **Gemini**: wrote `gpu/normal/gpu-loop.c` and prepared `gpu/normal/normal.patch`. Claude repaired
   that patch, then built and tested both.
-- **Grok**: wrote `bluetooth/bt_nodes_on.c`; Claude added the failure handling and tested it.
+- **Grok**: wrote `bluetooth/bt_uart_on.c` and `bluetooth/bt_nodes_on.c`, and drew the pictures in `screenshots/`. Claude
+  reviewed and tested the modules, added failure handling to the second, and relabeled the heat chart.
 - **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
 - **Codex**, **DeepSeek** and other AI tools: research, drafts and reviews.
 

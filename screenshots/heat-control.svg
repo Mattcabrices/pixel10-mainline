@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" font-family="Segoe UI, Arial, sans-serif">
+<rect width="1200" height="720" fill="#ffffff"/>
+<rect x="1" y="1" width="1198" height="718" fill="none" stroke="#d0d7de" stroke-width="2"/>
+<text x="600" y="46" text-anchor="middle" font-size="28" font-weight="700" fill="#1f2328">Slowing down beats stopping to cool</text>
+<text x="600" y="76" text-anchor="middle" font-size="16" fill="#424a53">Qwen4 35B on a hot Pixel 10 Pro XL, 5 CPU cores, two runs each</text>
+<text x="330.5" y="108" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">Writing speed, tokens per second</text>
+<line x1="86" y1="490.0" x2="575" y2="490.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="495.0" text-anchor="end" font-size="15" fill="#424a53">0</text>
+<line x1="86" y1="432.7" x2="575" y2="432.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="437.7" text-anchor="end" font-size="15" fill="#424a53">1</text>
+<line x1="86" y1="375.3" x2="575" y2="375.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="380.3" text-anchor="end" font-size="15" fill="#424a53">2</text>
+<line x1="86" y1="318.0" x2="575" y2="318.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="323.0" text-anchor="end" font-size="15" fill="#424a53">3</text>
+<line x1="86" y1="260.7" x2="575" y2="260.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="265.7" text-anchor="end" font-size="15" fill="#424a53">4</text>
+<line x1="86" y1="203.3" x2="575" y2="203.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="208.3" text-anchor="end" font-size="15" fill="#424a53">5</text>
+<line x1="86" y1="146.0" x2="575" y2="146.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="76" y="151.0" text-anchor="end" font-size="15" fill="#424a53">6</text>
+<line x1="86" y1="490" x2="575" y2="490" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="86" y1="146" x2="86" y2="490" stroke="#1f2328" stroke-width="1.5"/>
+<rect x="102.8" y="251.1" width="48" height="238.9" fill="#c2410c"/>
+<text x="126.8" y="243.1" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">4.167</text>
+<text x="126.8" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 126.8 508)">run 1</text>
+<rect x="184.3" y="237.8" width="48" height="252.2" fill="#c2410c"/>
+<text x="208.3" y="229.8" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">4.399</text>
+<text x="208.3" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 208.3 508)">run 2</text>
+<rect x="265.8" y="222.3" width="48" height="267.7" fill="#1d4ed8"/>
+<text x="289.8" y="214.3" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">4.670</text>
+<text x="289.8" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 289.8 508)">run 1</text>
+<rect x="347.3" y="221.4" width="48" height="268.6" fill="#1d4ed8"/>
+<text x="371.3" y="213.4" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">4.685</text>
+<text x="371.3" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 371.3 508)">run 2</text>
+<rect x="428.8" y="198.2" width="48" height="291.8" fill="#047857"/>
+<text x="452.8" y="190.2" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">5.090</text>
+<text x="452.8" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 452.8 508)">run 1</text>
+<rect x="510.3" y="198.4" width="48" height="291.6" fill="#047857"/>
+<text x="534.3" y="190.4" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">5.086</text>
+<text x="534.3" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 534.3 508)">run 2</text>
+<line x1="98.8" y1="598" x2="236.3" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="167.5" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">pause when hot</text>
+<line x1="261.8" y1="598" x2="399.3" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="330.5" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">fixed 1670 MHz</text>
+<line x1="424.8" y1="598" x2="562.3" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="493.5" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">throttling</text>
+<text x="934" y="108" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">Heat pauses per run</text>
+<line x1="700" y1="490.0" x2="1168" y2="490.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="495.0" text-anchor="end" font-size="15" fill="#424a53">0</text>
+<line x1="700" y1="432.7" x2="1168" y2="432.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="437.7" text-anchor="end" font-size="15" fill="#424a53">50</text>
+<line x1="700" y1="375.3" x2="1168" y2="375.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="380.3" text-anchor="end" font-size="15" fill="#424a53">100</text>
+<line x1="700" y1="318.0" x2="1168" y2="318.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="323.0" text-anchor="end" font-size="15" fill="#424a53">150</text>
+<line x1="700" y1="260.7" x2="1168" y2="260.7" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="265.7" text-anchor="end" font-size="15" fill="#424a53">200</text>
+<line x1="700" y1="203.3" x2="1168" y2="203.3" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="208.3" text-anchor="end" font-size="15" fill="#424a53">250</text>
+<line x1="700" y1="146.0" x2="1168" y2="146.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="690" y="151.0" text-anchor="end" font-size="15" fill="#424a53">300</text>
+<line x1="700" y1="490" x2="1168" y2="490" stroke="#1f2328" stroke-width="1.5"/>
+<line x1="700" y1="146" x2="700" y2="490" stroke="#1f2328" stroke-width="1.5"/>
+<rect x="715.0" y="198.7" width="48" height="291.3" fill="#c2410c"/>
+<text x="739.0" y="190.7" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">254</text>
+<text x="739.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 739.0 508)">run 1</text>
+<rect x="793.0" y="236.6" width="48" height="253.4" fill="#c2410c"/>
+<text x="817.0" y="228.6" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">221</text>
+<text x="817.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 817.0 508)">run 2</text>
+<rect x="871.0" y="337.5" width="48" height="152.5" fill="#1d4ed8"/>
+<text x="895.0" y="329.5" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">133</text>
+<text x="895.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 895.0 508)">run 1</text>
+<rect x="949.0" y="335.2" width="48" height="154.8" fill="#1d4ed8"/>
+<text x="973.0" y="327.2" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">135</text>
+<text x="973.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 973.0 508)">run 2</text>
+<text x="1051.0" y="482.0" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">0</text>
+<text x="1051.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 1051.0 508)">run 1</text>
+<text x="1129.0" y="482.0" text-anchor="middle" font-size="16" font-weight="600" fill="#1f2328">0</text>
+<text x="1129.0" y="508" text-anchor="end" font-size="15" fill="#1f2328" transform="rotate(-40 1129.0 508)">run 2</text>
+<line x1="711.0" y1="598" x2="845.0" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="778.0" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">pause when hot</text>
+<line x1="867.0" y1="598" x2="1001.0" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="934.0" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">fixed 1670 MHz</text>
+<line x1="1023.0" y1="598" x2="1157.0" y2="598" stroke="#8c959f" stroke-width="1"/>
+<text x="1090.0" y="622" text-anchor="middle" font-size="17" font-weight="600" fill="#1f2328">throttling</text>
+</svg>

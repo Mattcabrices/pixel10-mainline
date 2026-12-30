@@ -39,4 +39,9 @@ int main(int c, char **v) {
 	if (e2 == 0) { n = 0; int best = -127, ev = 0; uint8_t r[260]; struct pollfd p = { s, POLLIN, 0 }; time_t t = time(0);
 		while (time(0) - t < 8) { if (poll(&p, 1, 500) < 1) continue; int k = read(s, r, sizeof r); if (k > 13 && r[0] == 4 && r[1] == 0x3e && r[3] == 2) { ev++; add(r + 7); int8_t rssi = r[k - 1]; if (rssi > best && rssi < 20) best = rssi; } }
 		cmd(s, 0x200c, off, 2); printf("low energy scan, 8 s: %d devices, %d messages, strongest %d dBm\n", n, ev, best); }
+	if (e2 == 12) { /* Linux already used the extended commands, so the chip refuses the old ones */
+		uint8_t xp[8] = { 0, 0, 1, 0, 0x60, 0, 0x30, 0 }, xon[6] = { 1, 1 }, xoff[6] = { 0 }; e1 = cmd(s, 0x2041, xp, 8); e2 = cmd(s, 0x2042, xon, 6); printf("extended low energy scan: settings %d, start %d\n", e1, e2);
+		if (e2 == 0) { n = 0; int best = -127, ev = 0; uint8_t r[260]; struct pollfd p = { s, POLLIN, 0 }; time_t t = time(0);
+			while (time(0) - t < 8) { if (poll(&p, 1, 500) < 1) continue; int k = read(s, r, sizeof r); if (k > 18 && r[0] == 4 && r[1] == 0x3e && r[3] == 0x0d) { ev++; add(r + 8); int8_t rssi = r[18]; if (rssi > best && rssi < 20) best = rssi; } }
+			cmd(s, 0x2042, xoff, 6); printf("low energy scan, 8 s: %d devices, %d messages, strongest %d dBm\n", n, ev, best); } }
 	return info(s); }

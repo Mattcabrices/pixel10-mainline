@@ -64,6 +64,16 @@
 !/bluetooth/README.md
 !/bluetooth/bt-test.c
 !/bluetooth/bt_nodes_on.c
+!/bluetooth/bt_uart_on.c
+
+!/screenshots/
+/screenshots/*
+!/screenshots/pulse-card.png
+!/screenshots/heat-control.png
+!/screenshots/heat-control.svg
+!/screenshots/gpu-test.png
+!/screenshots/phone-linux.jpg
+!/screenshots/phone-qwen.jpg
 
 !/tools/
 /tools/*
