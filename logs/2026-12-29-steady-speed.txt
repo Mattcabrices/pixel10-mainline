@@ -1,0 +1,7 @@
+begin Wed Dec 30 02:01:31 UTC 2026
+A 5 cores 1862: start 41/37 C | read 12.26 | write warm-up 4.590 | WRITE STEADY 4.167 | pauses 254 in 241 s | end chip 51 battery 38 C
+B 3 cores 1862: start 40/36 C | read 12.25 | write warm-up 4.435 | WRITE STEADY 3.948 | pauses 111 in 253 s | end chip 50 battery 38 C
+C 5 cores 1670: start 40/36 C | read 11.02 | write warm-up 5.260 | WRITE STEADY 4.670 | pauses 133 in 221 s | end chip 51 battery 38 C
+D 4 cores 1862: start 40/36 C | read 12.25 | write warm-up 4.658 | WRITE STEADY 4.175 | pauses 195 in 241 s | end chip 50 battery 38 C
+A again: start 40/36 C | read 12.26 | write warm-up 4.885 | WRITE STEADY 4.399 | pauses 221 in 230 s | end chip 50 battery 37 C
+end Wed Dec 30 02:56:17 UTC 2026, kernel problems 0, battery 88%

@@ -19,9 +19,13 @@ written by AI.
 | GPU power, clock, firmware start | Work |
 | GPU temperature sensor | Works while the GPU driver is running |
 | GPU compute through Vulkan | **81,367 small jobs, every answer checked, 0 wrong**, 35 °C peak |
-| Local AI on the CPU | Qwen3.5-4B Q4_0 in llama.cpp: about 57 tokens/s reading, 10 writing |
-| GPU drawing, heavy load, heat, AI | **Not tested** |
-| TPU | Early work, not included here |
+| Local AI on the CPU | Qwen4 35B (2-bit) as a coding assistant with file, command and web tools: about 5 tokens/s writing when hot, with no heat pauses. Qwen3.5-4B Q4_0: about 57 tokens/s reading, 10 writing |
+| Storage, Wi-Fi with SSH | Work. Wi-Fi needs a small heartbeat to stay reachable |
+| Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
+| Bluetooth | **Does not work yet.** The chip has not answered a command. See `bluetooth/` |
+| GPU AI | Correct answers, but slower than the CPU |
+| GPU drawing, heavy load, heat | **Not tested** |
+| TPU | Runs a small model (Qwen2.5 1.5B, 8-bit) in tests. Not included here yet |
 
 ### Repeat test, 10 seconds per mode
 
@@ -48,7 +52,11 @@ small leak and is not explained yet.
 | `gpu/temp-test/`, `gpu/image-15/` | Test modules: GPU temperature, and switching the GPU nodes on by hand |
 | `patches/kernel/` | Small kernel changes. Many are marked `TEST` and are not meant for submission |
 | `ai/` | Scripts for running and timing the model on the phone |
-| `logs/` | Output of the two GPU compute runs |
+| `ai/harness/` | The coding assistant: chat program for the PC, and the locked room its commands run in on the phone |
+| `ai/pulse/` | A status card program written by Qwen on the phone itself, and the picture it made |
+| `bluetooth/` | Test module and scan tool for the Bluetooth bring-up, with results so far |
+| `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
+| `logs/` | Output of the GPU compute runs and the speed and heat tests |
 
 The patches apply to an omamobile 7.3-rc6 tree with several of its pull requests
 merged, including the GPU driver one. The scripts contain paths from the original

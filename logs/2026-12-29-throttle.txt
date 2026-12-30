@@ -1,0 +1,7 @@
+begin Wed Dec 30 02:57:31 UTC 2026
+T throttle: start 39/35 C | read 10.82 | write warm-up 5.359 | WRITE STEADY 5.090 | pauses 0 in 205 s | end chip 52 battery 37 C
+  338s 71 C, free 1862000 MB, read from storage 0 MB, memory 3148, cores 1267 MHz, average 1384, 13 changes
+C fixed 1670: start 39/36 C | read 11.01 | write warm-up 5.300 | WRITE STEADY 4.685 | pauses 135 in 220 s | end chip 51 battery 37 C
+T again: start 40/36 C | read 10.53 | write warm-up 5.296 | WRITE STEADY 5.086 | pauses 0 in 206 s | end chip 51 battery 38 C
+  339s 69 C, free 14121 MB, read from storage 0 MB, memory 3148, cores 1267 MHz, average 1373, 13 changes
+end Wed Dec 30 03:28:17 UTC 2026, kernel problems 0, battery 88%

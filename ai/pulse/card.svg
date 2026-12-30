@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="420">
+<rect width="800" height="420" fill="#1a1a2e"/>
+<text x="40" y="50" fill="#e0e0e0" font-family="monospace" font-size="24">Pixel 10 Pro XL on mainline Linux</text>
+<text x="40" y="85" fill="#a0a0a0" font-family="monospace" font-size="16">Kernel 7.3.0</text>
+<text x="40" y="110" fill="#a0a0a0" font-family="monospace" font-size="16">Uptime 3h 18m</text>
+<text x="40" y="145" fill="#a0a0a0" font-family="monospace" font-size="14">Memory</text>
+<rect x="190" y="135" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="135" width="46" height="16" fill="#4a9eff" rx="4"/>
+<text x="500" y="148" fill="#a0a0a0" font-family="monospace" font-size="14">16%</text>
+<text x="40" y="175" fill="#a0a0a0" font-family="monospace" font-size="14">Battery</text>
+<rect x="190" y="165" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="165" width="264" height="16" fill="#4aff4a" rx="4"/>
+<text x="500" y="178" fill="#a0a0a0" font-family="monospace" font-size="14">88%</text>
+<text x="40" y="222" fill="#a0a0a0" font-family="monospace" font-size="14">big-thermal</text>
+<rect x="190" y="210" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="210" width="174" height="16" fill="#ffa500" rx="4"/>
+<text x="500" y="222" fill="#a0a0a0" font-family="monospace" font-size="14">58.0 C</text>
+<text x="40" y="250" fill="#a0a0a0" font-family="monospace" font-size="14">mid-thermal</text>
+<rect x="190" y="238" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="238" width="174" height="16" fill="#ffa500" rx="4"/>
+<text x="500" y="250" fill="#a0a0a0" font-family="monospace" font-size="14">58.0 C</text>
+<text x="40" y="278" fill="#a0a0a0" font-family="monospace" font-size="14">little-thermal</text>
+<rect x="190" y="266" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="266" width="180" height="16" fill="#ffa500" rx="4"/>
+<text x="500" y="278" fill="#a0a0a0" font-family="monospace" font-size="14">60.0 C</text>
+<text x="40" y="306" fill="#a0a0a0" font-family="monospace" font-size="14">gpu-thermal</text>
+<text x="500" y="306" fill="#666" font-family="monospace" font-size="14">asleep</text>
+<text x="40" y="334" fill="#a0a0a0" font-family="monospace" font-size="14">tpu-thermal</text>
+<text x="500" y="334" fill="#666" font-family="monospace" font-size="14">asleep</text>
+<text x="40" y="362" fill="#a0a0a0" font-family="monospace" font-size="14">battery-thermal</text>
+<rect x="190" y="350" width="300" height="16" fill="#333" rx="4"/>
+<rect x="190" y="350" width="118" height="16" fill="#4aff4a" rx="4"/>
+<text x="500" y="362" fill="#a0a0a0" font-family="monospace" font-size="14">39.4 C</text>
+<text x="40" y="400" fill="#666" font-family="monospace" font-size="12">Written, compiled and tested by Qwen, running on this phone.</text>
+</svg>

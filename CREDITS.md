@@ -8,7 +8,7 @@ or missing, please open an issue and it will be fixed.
 - **[omamobile/linux-omamobile](https://github.com/omamobile/linux-omamobile)** and its
   contributors: the Pixel 10 kernel port that everything here runs on.
   **Derek Ross** maintains omamobile.
-- **Ryan Saari** ([saariuslystoned](https://github.com/saariuslystoned)): the Laguna GPU
+- **Ryan Saari**, also for the AoC, GSA and Bluetooth drivers the `bluetooth/` tests use ([saariuslystoned](https://github.com/saariuslystoned)): the Laguna GPU
   support in the PowerVR kernel driver, its clock driver and device tree
   ([linux-omamobile PR 487](https://github.com/omamobile/linux-omamobile/pull/487)), and the
   FreePVR package for omamobile
@@ -41,7 +41,9 @@ who made the decisions, approved each phone test and handled the phone.
 - **Claude**: planning, most test code, patches, builds, checks and phone test runs.
 - **Gemini**: wrote `gpu/normal/gpu-loop.c` and prepared `gpu/normal/normal.patch`. Claude repaired
   that patch, then built and tested both.
-- **Codex** and other AI tools: research, drafts and reviews.
+- **Grok**: wrote `bluetooth/bt_nodes_on.c`; Claude added the failure handling and tested it.
+- **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
+- **Codex**, **DeepSeek** and other AI tools: research, drafts and reviews.
 
 AI-written code can be wrong in ways that testing misses. The patches carry no `Signed-off-by`
 because they have not been through the human review that line stands for.
@@ -49,6 +51,6 @@ because they have not been through the human review that line stands for.
 ## Licenses
 
 - Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change.
-- `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/` and the documents: MIT.
+- `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/`, `tools/`, `bluetooth/bt-test.c` and the documents: MIT.
 
 Full texts are in `LICENSES/`. Linked projects have their own licenses.
