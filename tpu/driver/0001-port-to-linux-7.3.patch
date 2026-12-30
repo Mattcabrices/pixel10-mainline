@@ -1,0 +1,1318 @@
+diff --git a/edgetpu/edgetpu-client.c b/edgetpu/edgetpu-client.c
+index dfc7a02..ac35de9 100755
+--- a/edgetpu/edgetpu-client.c
++++ b/edgetpu/edgetpu-client.c
+@@ -21,6 +21,7 @@
+ #include <linux/refcount.h>
+ #include <linux/rwsem.h>
+ #include <linux/sched.h>
++#include <linux/sched/task.h>
+ #include <linux/slab.h>
+ #include <linux/stddef.h>
+ #include <linux/string.h>
+@@ -243,12 +244,14 @@ void edgetpu_client_update_name(struct edgetpu_client *client, pid_t task_id)
+ 	struct task_struct *tsk;
+ 
+ 	rcu_read_lock();
+-	tsk = find_task_by_vpid(task_id);
+-	if (tsk)
++	tsk = get_pid_task(find_vpid(task_id), PIDTYPE_PID);
++	rcu_read_unlock();
++	if (tsk) {
+ 		snprintf(client->name, sizeof(client->name), "%s.%u", tsk->comm, client->client_id);
+-	else
++		put_task_struct(tsk);
++	} else {
+ 		snprintf(client->name, sizeof(client->name), "?.%u", client->client_id);
+-	rcu_read_unlock();
++	}
+ }
+ 
+ void edgetpu_client_set_tgid(struct edgetpu_client *client, pid_t task_id)
+diff --git a/edgetpu/edgetpu-debug.c b/edgetpu/edgetpu-debug.c
+index 1d26c52..995f21b 100755
+--- a/edgetpu/edgetpu-debug.c
++++ b/edgetpu/edgetpu-debug.c
+@@ -363,7 +363,8 @@ err_rpm_put:
+ 	pm_runtime_put(etdev->dev);
+ }
+ 
+-#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP) || IS_ENABLED(CONFIG_EDGETPU_TEST)
++#if (IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP) || IS_ENABLED(CONFIG_EDGETPU_TEST)) && \
++	!defined(EDGETPU_SSCD_COMPAT_ONLY)
+ 
+ /*
+  * The minimum wait time in millisecond to be enforced between two successive calls to the SSCD
+@@ -642,10 +643,13 @@ static void edgetpu_debug_dump_exit(struct edgetpu_dev *etdev)
+ 	platform_device_unregister(to_mobile_dev(etdev)->sscd_info.dev);
+ }
+ 
+-#else /* IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP) || IS_ENABLED(CONFIG_EDGETPU_TEST) */
++#else
+ 
+ static int edgetpu_debug_dump_init(struct edgetpu_dev *etdev)
+ {
++#if IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP) || IS_ENABLED(CONFIG_EDGETPU_TEST)
++	dev_warn_once(etdev->dev, "SSCD reporting unavailable with compatibility header\n");
++#endif
+ 	return 0;
+ }
+ 
+@@ -657,7 +661,7 @@ void edgetpu_debug_dump(struct edgetpu_dev *etdev, u64 dump_reason)
+ {
+ }
+ 
+-#endif /* IS_ENABLED(CONFIG_SUBSYSTEM_COREDUMP) || IS_ENABLED(CONFIG_EDGETPU_TEST) */
++#endif
+ 
+ void edgetpu_debug_init(struct edgetpu_dev *etdev)
+ {
+diff --git a/edgetpu/edgetpu-firmware.c b/edgetpu/edgetpu-firmware.c
+index a5fcbc4..416c044 100755
+--- a/edgetpu/edgetpu-firmware.c
++++ b/edgetpu/edgetpu-firmware.c
+@@ -11,9 +11,11 @@
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/limits.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_platform.h>
++#include <linux/overflow.h>
+ #include <linux/platform_device.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -91,6 +93,8 @@ struct edgetpu_image_config_mapping {
+ struct edgetpu_firmware {
+ 	struct edgetpu_dev *etdev;
+ 	/* Physical address of the firmware image */
++	phys_addr_t fw_carveout_start;
++	size_t fw_carveout_size;
+ 	phys_addr_t fw_region_paddr;
+ 	/* Size of the firmware region */
+ 	size_t fw_region_size;
+@@ -191,12 +195,12 @@ static int add_image_config_iova_translate(struct edgetpu_dev *etdev, dma_addr_t
+ 	return edgetpu_mmu_add_translation(etdev, daddr, paddr, size, gcip_map_flags, etdomain);
+ }
+ 
+-void edgetpu_firmware_shared_mappings_context_map(struct edgetpu_dev *etdev,
++int edgetpu_firmware_shared_mappings_context_map(struct edgetpu_dev *etdev,
+ 						  struct edgetpu_iommu_domain *etdomain)
+ {
+ 	struct edgetpu_firmware *et_fw = etdev->firmware;
+ 	struct edgetpu_image_config_mapping *image_config_map;
+-	int ret;
++	int ret = 0;
+ 
+ 	mutex_lock(&et_fw->image_config_map_list_lock);
+ 	list_for_each_entry(image_config_map, &et_fw->image_config_map_list, list) {
+@@ -205,13 +209,26 @@ void edgetpu_firmware_shared_mappings_context_map(struct edgetpu_dev *etdev,
+ 			ret = add_image_config_iova_translate(
+ 				etdev, image_config_map->daddr, image_config_map->paddr,
+ 				image_config_map->size, image_config_map->cfg_map_flags, etdomain);
+-			if (ret)
++			if (ret) {
+ 				etdev_warn(etdev, "img cfg map %pad -> %pap pasid=%u error=%d\n",
+ 					   &image_config_map->daddr, &image_config_map->paddr,
+ 					   etdomain->pasid, ret);
++				goto rollback;
++			}
+ 		}
+ 	}
++	goto out;
++
++rollback:
++	list_for_each_entry_continue_reverse(image_config_map, &et_fw->image_config_map_list, list) {
++		if (!image_config_map->sgt &&
++		    GCIP_IMAGE_CONFIG_MAP_SHARED(image_config_map->cfg_map_flags))
++			edgetpu_mmu_remove_translation(etdev, image_config_map->daddr,
++						       image_config_map->size, etdomain);
++	}
++out:
+ 	mutex_unlock(&et_fw->image_config_map_list_lock);
++	return ret;
+ }
+ 
+ void edgetpu_firmware_shared_mappings_context_unmap(struct edgetpu_dev *etdev,
+@@ -421,7 +438,9 @@ static int edgetpu_firmware_gsa_authenticate(struct edgetpu_dev *etdev, const st
+ 
+ 	etdev_dbg(etdev, "GSA Reports TPU state: %d\n", tpu_state);
+ 
+-	if (tpu_state > GSA_TPU_STATE_INACTIVE) {
++	if (tpu_state > GSA_TPU_STATE_LOADED)
++		return -EBUSY;
++	if (tpu_state == GSA_TPU_STATE_LOADED) {
+ 		ret = gsa_unload_tpu_fw_image(et_fw->gsa_dev);
+ 		if (ret) {
+ 			etdev_warn(etdev, "GSA release failed: %d\n", ret);
+@@ -496,6 +515,17 @@ static int edgetpu_firmware_update_remapped_data_region(struct edgetpu_dev *etde
+ 	int ret;
+ 	size_t iremap_pool_mem_offset = EDGETPU_POOL_MEM_OFFSET;
+ 
++	if (i_has_telemetry_config &&
++	    (check_add_overflow(telemetry_config.log_buffer_size,
++				telemetry_config.trace_buffer_size, &iremap_pool_mem_offset) ||
++	     check_mul_overflow(iremap_pool_mem_offset, telemetry_config.count,
++				&iremap_pool_mem_offset) ||
++	     check_add_overflow(iremap_pool_mem_offset, EDGETPU_TELEMETRY_BUFFERS_OFFSET,
++				&iremap_pool_mem_offset)))
++		return -ERANGE;
++	if (iremap_pool_mem_offset >= shared_data_size)
++		return -ERANGE;
++
+ 	if (et_fw->shared_data_daddr == shared_data_daddr &&
+ 	    et_fw->shared_data_size == shared_data_size &&
+ 	    et_fw->shared_data_paddr == shared_data_paddr)
+@@ -542,10 +572,7 @@ static int edgetpu_firmware_update_remapped_data_region(struct edgetpu_dev *etde
+ 		etdev->num_telemetry_buffers = telemetry_config.count;
+ 		etdev->log_buffer_size = telemetry_config.log_buffer_size;
+ 		etdev->trace_buffer_size = telemetry_config.trace_buffer_size;
+-		iremap_pool_mem_offset = EDGETPU_TELEMETRY_BUFFERS_OFFSET +
+-					 (etdev->log_buffer_size + etdev->trace_buffer_size) *
+-					 etdev->num_telemetry_buffers;
+-	} else {
++		} else {
+ 		etdev->num_telemetry_buffers = EDGETPU_NUM_CORES;
+ 		etdev->log_buffer_size = EDGETPU_TELEMETRY_LOG_BUFFER_SIZE;
+ 		etdev->trace_buffer_size = EDGETPU_TELEMETRY_TRACE_BUFFER_SIZE;
+@@ -731,7 +758,8 @@ static int edgetpu_firmware_setup_image(struct edgetpu_firmware *et_fw, const st
+ 	struct edgetpu_dev *etdev = et_fw->etdev;
+ 	const struct gcip_image_config *image_config;
+ 	struct gcip_image_config_parser *cfg_parser = edgetpu_firmware_get_img_cfg_parser(et_fw);
+-	phys_addr_t image_start, image_end, carveout_start, carveout_end;
++	phys_addr_t start, end, carveout_end;
++	size_t region_size, shared_size;
+ 
+ 	if (fw->size < GCIP_FW_MAX_HEADER_SIZE) {
+ 		etdev_err(etdev, "Invalid firmware image size: %zu < %d\n", fw->size,
+@@ -750,14 +778,33 @@ static int edgetpu_firmware_setup_image(struct edgetpu_firmware *et_fw, const st
+ 		return -EINVAL;
+ 	}
+ 
+-	et_fw->fw_region_paddr =
+-		gcip_get_fixed_mem_address(image_config, image_config->firmware_base);
+-	et_fw->fw_region_size =
+-		image_config->shared_data_start ?
+-			gcip_get_fixed_mem_address(image_config, image_config->shared_data_start) -
+-				gcip_get_fixed_mem_address(image_config,
+-							   image_config->firmware_base) :
+-			EDGETPU_DEFAULT_FW_LIMIT;
++	fw_header_size = gcip_common_get_fw_header_size(fw->data, EDGETPU_FW_MAGIC);
++	if (!fw_header_size || fw_header_size >= fw->size)
++		return -EINVAL;
++
++	start = gcip_get_fixed_mem_address(image_config, image_config->firmware_base);
++	if (image_config->shared_data_start) {
++		end = gcip_get_fixed_mem_address(image_config, image_config->shared_data_start);
++		if (end <= start)
++			return -ERANGE;
++		region_size = end - start;
++	} else {
++		region_size = EDGETPU_DEFAULT_FW_LIMIT;
++	}
++
++	shared_size = image_config->shared_data_start && image_config->shared_data_size ?
++		image_config->shared_data_size : EDGETPU_DEFAULT_REMAPPED_DATA_SIZE;
++	if (check_add_overflow(start, region_size, &end) ||
++	    check_add_overflow(et_fw->fw_carveout_start, et_fw->fw_carveout_size, &carveout_end) ||
++	    start < et_fw->fw_carveout_start || end > carveout_end ||
++	    image_config->carveout_base < image_config->firmware_base ||
++	    !image_config->firmware_size || image_config->firmware_size > region_size ||
++	    image_config->firmware_size - 1 > U32_MAX - image_config->firmware_base ||
++	    fw->size - fw_header_size > region_size || shared_size > carveout_end - end)
++		return -ERANGE;
++
++	et_fw->fw_region_paddr = start;
++	et_fw->fw_region_size = region_size;
+ 
+ 	image_vaddr = memremap(et_fw->fw_region_paddr, et_fw->fw_region_size, MEMREMAP_WC);
+ 	if (!image_vaddr) {
+@@ -783,15 +830,10 @@ static int edgetpu_firmware_setup_image(struct edgetpu_firmware *et_fw, const st
+ 	if (et_fw->gsa_dev) {
+ 		/* The following also copies the image to the carveout. */
+ 		ret = edgetpu_firmware_gsa_authenticate(etdev, fw, image_vaddr);
+-		if (ret && gcip_image_config_is_ns(image_config)) {
+-			etdev_warn(etdev, "GSA authenticate of non-secure image failed: %d\n", ret);
+-			ret = 0;
+-		}
+ 	} else if (gcip_image_config_is_ns(image_config)) {
+ 		etdev_dbg(etdev, "No GSA device available, but firmware is non-secure.");
+ 		etdev_dbg(etdev, "Continuing without authentication.");
+ 		/* Copy the firmware image to the target location, skipping the header. */
+-		fw_header_size = gcip_common_get_fw_header_size(fw->data, EDGETPU_FW_MAGIC);
+ 		etdev_dbg(etdev, "Copying %zu bytes to physical address %pap\n",
+ 			  fw->size - fw_header_size, &et_fw->fw_region_paddr);
+ 		memcpy(image_vaddr, fw->data + fw_header_size, fw->size - fw_header_size);
+@@ -805,22 +847,6 @@ static int edgetpu_firmware_setup_image(struct edgetpu_firmware *et_fw, const st
+ 	if (ret)
+ 		goto out;
+ 
+-	image_start =
+-		(phys_addr_t)gcip_get_fixed_mem_address(image_config, image_config->carveout_base);
+-	image_end = (phys_addr_t)gcip_get_fixed_mem_address(
+-		image_config, image_config->firmware_base + image_config->firmware_size - 1);
+-	carveout_start = et_fw->fw_region_paddr;
+-	carveout_end = carveout_start + et_fw->fw_region_size - 1;
+-
+-	/* Image must fit within the carveout */
+-	if (image_start < carveout_start || image_end > carveout_end) {
+-		etdev_err(etdev, "Firmware image doesn't fit in carveout\n");
+-		etdev_err(etdev, "Image config: %pap - %pap\n", &image_start, &image_end);
+-		etdev_err(etdev, "Carveout: %pap - %pap\n", &carveout_start, &carveout_end);
+-		ret = -ERANGE;
+-		goto out;
+-	}
+-
+ 	ret = gcip_image_config_parse(cfg_parser, image_config);
+ 	et_fw->sanitizer_status =
+ 		GCIP_IMAGE_CONFIG_SANITIZER_STATUS(image_config->sanitizer_config);
+@@ -951,8 +977,10 @@ static int edgetpu_firmware_handshake(struct edgetpu_firmware *et_fw)
+ 		etdev_warn(etdev, "firmware tracing restore error: %d", ret);
+ 
+ 	ret = gcip_thermal_restore_on_powering(etdev->thermal);
+-	if (ret)
++	if (ret) {
+ 		etdev_warn(etdev, "thermal restore error: %d", ret);
++		goto error_trace_end;
++	}
+ 
+ 	/* set_device_properties not enabled in production b/405471390 */
+ 	if (IS_ENABLED(CONFIG_EDGETPU_TEST)) {
+@@ -1509,30 +1537,30 @@ void edgetpu_firmware_destroy(struct edgetpu_dev *etdev)
+ 
+ #if EDGETPU_HAS_GSA
+ 
+-static void edgetpu_firmware_setup_gsa(struct edgetpu_dev *etdev)
++static int edgetpu_firmware_setup_gsa(struct edgetpu_firmware *et_fw)
+ {
+-	struct edgetpu_firmware *et_fw = etdev->firmware;
+-	struct device *dev = etdev->dev;
++	struct device *dev = et_fw->etdev->dev;
+ 	struct device_node *np;
+ 	struct platform_device *gsa_pdev;
++	struct device *supplier;
+ 
+-	/* Get GSA device from device tree */
+ 	np = of_parse_phandle(dev->of_node, "gsa-device", 0);
+-	if (!np) {
+-		etdev_warn(
+-			etdev,
+-			"No \"gsa-device\" property in device tree, authentication not available.");
+-		return;
+-	}
++	if (!np)
++		return -ENODEV;
+ 
+ 	gsa_pdev = of_find_device_by_node(np);
++	of_node_put(np);
+ 	if (!gsa_pdev)
+-		etdev_warn(etdev,
+-			   "GSA device not found in device tree, authentication not available.");
+-	else
+-		et_fw->gsa_dev = &gsa_pdev->dev;
++		return -EPROBE_DEFER;
+ 
+-	of_node_put(np);
++	supplier = &gsa_pdev->dev;
++	if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER) ||
++	    !dev_get_drvdata(supplier)) {
++		put_device(supplier);
++		return -EPROBE_DEFER;
++	}
++	et_fw->gsa_dev = supplier;
++	return 0;
+ }
+ 
+ static void edgetpu_firmware_cleanup_gsa(struct edgetpu_dev *etdev)
+@@ -1560,8 +1588,9 @@ void edgetpu_firmware_set_fake_gsa_dev(struct edgetpu_dev *etdev, struct device
+ 
+ #else /* EDGETPU_HAS_GSA */
+ 
+-static void edgetpu_firmware_setup_gsa(struct edgetpu_dev *etdev)
++static int edgetpu_firmware_setup_gsa(struct edgetpu_firmware *et_fw)
+ {
++	return -EOPNOTSUPP;
+ }
+ 
+ static void edgetpu_firmware_cleanup_gsa(struct edgetpu_dev *etdev)
+@@ -1581,19 +1610,30 @@ int edgetpu_firmware_setup_fw_carveout(struct edgetpu_dev *etdev, phys_addr_t fw
+ {
+ 	struct edgetpu_firmware *et_fw;
+ 	void *fw_carveout_vaddr;
++	phys_addr_t end;
+ 	int ret;
+ 
++	if (check_add_overflow(fw_carveout_paddr, fw_carveout_size, &end) ||
++	    fw_carveout_size < EDGETPU_DEFAULT_FW_LIMIT + EDGETPU_DEFAULT_REMAPPED_DATA_SIZE)
++		return -ERANGE;
++
+ 	et_fw = kzalloc(sizeof(*et_fw), GFP_KERNEL);
+ 	if (!et_fw)
+ 		return -ENOMEM;
+ 	et_fw->etdev = etdev;
+ 	mutex_init(&et_fw->fw_state_lock);
++	ret = edgetpu_firmware_setup_gsa(et_fw);
++	if (ret)
++		goto out_free_et_fw;
+ 
++	et_fw->fw_carveout_start = fw_carveout_paddr;
++	et_fw->fw_carveout_size = fw_carveout_size;
+ 	et_fw->fw_region_paddr = fw_carveout_paddr;
+ 	et_fw->fw_region_size = EDGETPU_DEFAULT_FW_LIMIT;
+ 	et_fw->shared_data_daddr = EDGETPU_INSTRUCTION_REMAP_BASE + et_fw->fw_region_size;
+ 	et_fw->shared_data_size = EDGETPU_DEFAULT_REMAPPED_DATA_SIZE;
+-	et_fw->shared_data_vaddr = memremap(et_fw->fw_region_paddr + et_fw->fw_region_size,
++	et_fw->shared_data_paddr = et_fw->fw_region_paddr + et_fw->fw_region_size;
++	et_fw->shared_data_vaddr = memremap(et_fw->shared_data_paddr,
+ 					    et_fw->shared_data_size, MEMREMAP_WC);
+ 	if (!et_fw->shared_data_vaddr) {
+ 		etdev_err(etdev, "Shared fw memory remap failed");
+@@ -1627,12 +1667,12 @@ int edgetpu_firmware_setup_fw_carveout(struct edgetpu_dev *etdev, phys_addr_t fw
+ 	}
+ 
+ 	etdev->firmware = et_fw;
+-	edgetpu_firmware_setup_gsa(etdev);
+ 	return 0;
+ 
+ out_unmap_fw:
+ 	memunmap(et_fw->shared_data_vaddr);
+ out_free_et_fw:
++	put_device(et_fw->gsa_dev);
+ 	kfree(et_fw);
+ 	return ret;
+ }
+diff --git a/edgetpu/edgetpu-firmware.h b/edgetpu/edgetpu-firmware.h
+index c942983..a0d5580 100755
+--- a/edgetpu/edgetpu-firmware.h
++++ b/edgetpu/edgetpu-firmware.h
+@@ -147,7 +147,7 @@ uint64_t edgetpu_firmware_get_build_time(struct edgetpu_firmware *et_fw);
+ enum gcip_fw_flavor edgetpu_firmware_get_flavor(struct edgetpu_dev *etdev);
+ 
+ /* Establish "shared" mappings from the firmware image config at domain attach time. */
+-void edgetpu_firmware_shared_mappings_context_map(struct edgetpu_dev *etdev,
++int edgetpu_firmware_shared_mappings_context_map(struct edgetpu_dev *etdev,
+ 						  struct edgetpu_iommu_domain *etdomain);
+ 
+ /* Unmap "shared" mappings from the firmware image config at domain detach time. */
+diff --git a/edgetpu/edgetpu-google-iommu.c b/edgetpu/edgetpu-google-iommu.c
+index 53eb8fd..fad6e0a 100755
+--- a/edgetpu/edgetpu-google-iommu.c
++++ b/edgetpu/edgetpu-google-iommu.c
+@@ -46,6 +46,8 @@ struct edgetpu_iommu {
+ 	 * The implementation will fall back to dynamically allocated domains otherwise.
+ 	 */
+ 	struct gcip_domain_pool domain_pool;
++	/* Whether the Pixel SMMU device fault handler was registered. */
++	bool device_fault_handler_registered;
+ };
+ 
+ bool edgetpu_mmu_is_domain_default_domain(struct edgetpu_dev *etdev,
+@@ -153,8 +155,13 @@ int edgetpu_mmu_attach(struct edgetpu_dev *etdev)
+ 	}
+ 
+ 	ret = pixel_iommu_register_fault_handler(etdev->dev, edgetpu_device_fault_handler, etdev);
+-	if (ret)
++	if (ret == -EOPNOTSUPP) {
++		dev_warn_once(etdev->dev, "Ordinary non-stall TPU faults appear only in the SMMU log\n");
++	} else if (ret) {
+ 		goto err_destroy_pool;
++	} else {
++		etiommu->device_fault_handler_registered = true;
++	}
+ 
+ 	etiommu->iommu_group = iommu_group_get(etdev->dev);
+ 	if (etiommu->iommu_group)
+@@ -172,7 +179,8 @@ int edgetpu_mmu_attach(struct edgetpu_dev *etdev)
+ 	return 0;
+ 
+ err_put_group:
+-	pixel_iommu_unregister_fault_handler(etdev->dev);
++	if (etiommu->device_fault_handler_registered)
++		pixel_iommu_unregister_fault_handler(etdev->dev);
+ 	if (etiommu->iommu_group)
+ 		iommu_group_put(etiommu->iommu_group);
+ err_destroy_pool:
+@@ -190,7 +198,8 @@ void edgetpu_mmu_detach(struct edgetpu_dev *etdev)
+ 
+ 	if (!etiommu)
+ 		return;
+-	pixel_iommu_unregister_fault_handler(etdev->dev);
++	if (etiommu->device_fault_handler_registered)
++		pixel_iommu_unregister_fault_handler(etdev->dev);
+ 
+ 	for (i = 1; i < EDGETPU_NUM_PASIDS; i++) {
+ 		if (etiommu->attached_etdomains[i]) {
+@@ -344,7 +353,13 @@ int edgetpu_mmu_attach_domain(struct edgetpu_dev *etdev,
+ 	etiommu->attached_etdomains[pasid] = etdomain;
+ 	etdomain->pasid = pasid;
+ 	/* Establish "shared to all contexts" mappings from the firmware image config. */
+-	edgetpu_firmware_shared_mappings_context_map(etdev, etdomain);
++	ret = edgetpu_firmware_shared_mappings_context_map(etdev, etdomain);
++	if (ret) {
++		etiommu->attached_etdomains[pasid] = NULL;
++		etdomain->pasid = IOMMU_PASID_INVALID;
++		gcip_domain_pool_detach(&etiommu->domain_pool, etdomain->gdomain);
++		return ret;
++	}
+ 	return 0;
+ }
+ 
+diff --git a/edgetpu/edgetpu-ikv.c b/edgetpu/edgetpu-ikv.c
+index 06dad4b..38ebc9d 100755
+--- a/edgetpu/edgetpu-ikv.c
++++ b/edgetpu/edgetpu-ikv.c
+@@ -702,7 +702,7 @@ int edgetpu_ikv_send_cmd(struct edgetpu_ikv *etikv, void *cmd, struct edgetpu_de
+ 	}
+ 
+ 	if (in_fence)
+-		dma_fence_enable_sw_signaling(in_fence);
++		dma_fence_enable_signaling(in_fence);
+ 
+ 	ikv_resp = kzalloc(sizeof(*ikv_resp), GFP_KERNEL);
+ 	if (!ikv_resp) {
+diff --git a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
+index 8acffe5..a7bfa75 100755
+--- a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
++++ b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-dma-fence.c
+@@ -307,7 +307,7 @@ int gcip_signal_dma_fence_with_status(struct dma_fence *fence, int error, bool i
+ 			ret = -EPERM;
+ 			continue;
+ 		}
+-		spin_lock_irqsave(cur->lock, flags);
++		dma_fence_lock_irqsave(cur, flags);
+ 		/* don't signal fence twice */
+ 		if (unlikely(test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &cur->flags)))
+ 			goto cont_unlock;
+@@ -318,7 +318,7 @@ int gcip_signal_dma_fence_with_status(struct dma_fence *fence, int error, bool i
+ 		if (ret == -EBUSY)
+ 			ret = 0;
+ cont_unlock:
+-		spin_unlock_irqrestore(cur->lock, flags);
++		dma_fence_unlock_irqrestore(cur, flags);
+ 	}
+ 
+ 	return ret;
+@@ -479,7 +479,7 @@ void gcip_dma_fence_array_disable_signaling(struct dma_fence *fence)
+ 	if (!dma_fence_is_array(fence))
+ 		return;
+ 
+-	spin_lock_irqsave(fence->lock, flags);
++	dma_fence_lock_irqsave(fence, flags);
+ 
+ 	if (!test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags))
+ 		goto out;
+@@ -492,5 +492,5 @@ void gcip_dma_fence_array_disable_signaling(struct dma_fence *fence)
+ 	clear_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags);
+ 
+ out:
+-	spin_unlock_irqrestore(fence->lock, flags);
++	dma_fence_unlock_irqrestore(fence, flags);
+ }
+diff --git a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-iommu.c b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
+index 48a2efb..3667e97 100755
+--- a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
++++ b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-iommu.c
+@@ -87,6 +87,9 @@ static unsigned int gcip_iommu_domain_map_sg(struct gcip_iommu_domain *domain,
+ 	int ret;
+ 	bool allocated = false;
+ 
++	if (gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return 0;
++
+ 	/* Calculates how much IOVA space we need. */
+ 	for_each_sg(sgl, sg, nents, i)
+ 		iova_len += sg->length;
+@@ -518,11 +521,15 @@ unsigned int gcip_iommu_domain_map_sgt_to_iova(struct gcip_iommu_domain *domain,
+ 	uint orig_nents = sgt->orig_nents;
+ 	uint nents_mapped;
+ 
++	if (*gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return 0;
++
+ 	nents_mapped = gcip_iommu_domain_map_sg(domain, sgl, orig_nents, iova, *gcip_map_flags);
+ 
+ 	sgt->nents = nents_mapped;
+ 
+-	sync_sg_if_needed(domain->dev, sgt, *gcip_map_flags, true);
++	if (nents_mapped)
++		sync_sg_if_needed(domain->dev, sgt, *gcip_map_flags, true);
+ 
+ 	return nents_mapped;
+ }
+@@ -602,6 +609,9 @@ gcip_iommu_get_domain_for_dev_from_pool(struct device *dev, enum gcip_iommu_doma
+ u64 gcip_iommu_encode_gcip_map_flags(enum dma_data_direction dir, bool coherent,
+ 				     unsigned long dma_attrs, bool restrict_iova, bool mmio)
+ {
++	if (dma_attrs >= BIT(GCIP_MAP_FLAGS_DMA_ATTR_BIT_SIZE))
++		return GCIP_MAP_FLAGS_INVALID;
++
+ 	if (dir == DMA_FROM_DEVICE)
+ 		dir = DMA_BIDIRECTIONAL;
+ 	else if (dir == DMA_NONE)
+@@ -620,6 +630,9 @@ dma_addr_t gcip_iommu_alloc_iova(struct gcip_iommu_domain *domain, size_t size,
+ 	bool restrict_iova = GCIP_MAP_FLAGS_GET_RESTRICT_IOVA(gcip_map_flags);
+ 	dma_addr_t iova;
+ 
++	if (gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return 0;
++
+ 	iova = space->ops->alloc(space, ALIGN(size, space->granule), restrict_iova);
+ 	if (!iova)
+ 		dev_err(domain->dev, "%siova alloc size %zu failed", restrict_iova ? "32-bit " : "",
+@@ -643,6 +656,9 @@ int gcip_iommu_map(struct gcip_iommu_domain *domain, dma_addr_t iova, phys_addr_
+ 	unsigned long attrs = GCIP_MAP_FLAGS_GET_DMA_ATTR(gcip_map_flags);
+ 	int prot = dma_info_to_prot(dir, coherent, attrs);
+ 
++	if (gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return -EINVAL;
++
+ 	if (mmio)
+ 		prot |= IOMMU_MMIO;
+ 
+diff --git a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-mapping.c b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-mapping.c
+index acdade2..e6fd982 100755
+--- a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-mapping.c
++++ b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-mapping.c
+@@ -87,12 +87,15 @@ static unsigned int gcip_get_gup_flags(u64 host_addr, struct device *dev,
+ 	struct vm_area_struct *vma;
+ 	unsigned int gup_flags;
+ 	vm_flags_t vm_flags;
++	bool cow_mapping = false;
+ 	unsigned long untagged_host_addr = untagged_addr(host_addr);
+ 
+ 	mmap_read_lock(current->mm);
+ 	vma = vma_lookup(current->mm, untagged_host_addr & PAGE_MASK);
+-	if (vma)
++	if (vma) {
+ 		vm_flags = vma->vm_flags;
++		cow_mapping = vma_is_cow_mapping(vma);
++	}
+ 	mmap_read_unlock(current->mm);
+ 
+ 	if (!vma) {
+@@ -105,7 +108,7 @@ static unsigned int gcip_get_gup_flags(u64 host_addr, struct device *dev,
+ 		gup_flags = FOLL_LONGTERM;
+ 	}
+ 
+-	if (vma && is_cow_mapping(vm_flags) && (gup_flags & FOLL_WRITE)) {
++	if (cow_mapping && (gup_flags & FOLL_WRITE)) {
+ 		dev_dbg(dev, "%#llx maps copy-on-write (vm_flags %#lx)", host_addr, vm_flags);
+ 		*map_debug_flags |= GCIP_MAP_DEBUG_COW;
+ 	}
+@@ -168,12 +171,9 @@ static int gcip_pin_user_pages(struct device *dev, struct page **pages, unsigned
+ 
+ 	/*
+ 	 * pin_user_pages may fail due to temporary page reference counts held
+-	 * in various areas. Retry under lru_cache_disable to release additional
+-	 * reference counts from the LRU cache.
++	 * in various areas. Retry to allow those references to be released.
+ 	 */
+ 	for (tried = 0; tried < 5; tried++) {
+-		if (tried > 0)
+-			lru_cache_disable();
+ 		if (pin_user_pages_lock)
+ 			mutex_lock(pin_user_pages_lock);
+ 		mmap_read_lock(current->mm);
+@@ -184,22 +184,20 @@ static int gcip_pin_user_pages(struct device *dev, struct page **pages, unsigned
+ 		if (pin_user_pages_lock)
+ 			mutex_unlock(pin_user_pages_lock);
+ 
+-		if (tried > 0)
+-			lru_cache_enable();
+-
+ 		if (ret == num_pages)
+ 			break;
+ 
+-		if (ret >= 0) {
+-			dev_warn(dev, "try #%d pinned %u of %u pages requested", tried + 1, ret,
+-				 num_pages);
+-			for (i = 0; i < ret; i++)
+-				unpin_user_page(pages[i]);
+-		}
++		if (ret < 0)
++			return ret;
++
++		dev_warn(dev, "try #%d pinned %u of %u pages requested", tried + 1, ret,
++			 num_pages);
++		for (i = 0; i < ret; i++)
++			unpin_user_page(pages[i]);
+ 		ret = 0;
+ 	}
+ 	if (tried > 0 && (ret == num_pages))
+-		dev_info(dev, "pinning required %d retries with LRU cache disabled", tried);
++		dev_info(dev, "pinning required %d retries", tried);
+ 
+ 	return ret;
+ }
+@@ -243,7 +241,7 @@ gcip_mapping_alloc_and_pin_user_pages(struct device *dev, u64 host_address, uint
+ 	ret = gcip_pin_user_pages(dev, pages, start_addr, num_pages, *gup_flags,
+ 				  pin_user_pages_lock);
+ 	if (ret == num_pages)
+-		return pages;
++		goto charge_pages;
+ 
+ 	if (!(*gup_flags & FOLL_WRITE))
+ 		goto err_free_pages;
+@@ -257,6 +255,7 @@ gcip_mapping_alloc_and_pin_user_pages(struct device *dev, u64 host_address, uint
+ 	if (ret != num_pages)
+ 		goto err_free_pages;
+ 
++charge_pages:
+ 	atomic64_add(num_pages, &current->mm->pinned_vm);
+ 
+ 	return pages;
+@@ -459,6 +458,9 @@ struct gcip_mapping *gcip_mapping_buffer_map_to_iova(struct gcip_iommu_domain *d
+ 	int ret;
+ 	int i;
+ 
++	if (gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return ERR_PTR(-EINVAL);
++
+ 	buffer_mapping = kzalloc(sizeof(*buffer_mapping), GFP_KERNEL);
+ 	if (!buffer_mapping)
+ 		return ERR_PTR(-ENOMEM);
+@@ -717,7 +719,11 @@ static struct sg_table *gcip_mapping_dmabuf_sgt_create(struct device *dev, struc
+ 		return ERR_CAST(attachment);
+ 	}
+ 
+-	attachment->dma_map_attrs |= GCIP_MAP_FLAGS_GET_DMA_ATTR(gcip_map_flags);
++	/*
++	 * Linux 7.3-rc6 removed dma_buf_attachment.dma_map_attrs; exporters
++	 * select their own DMA attributes.  The importer's attributes remain in
++	 * gcip_map_flags for the per-context mapping.
++	 */
+ 
+ 	/* Map the attachment into the default domain. */
+ 	dma_resv_lock(dmabuf->resv, NULL);
+@@ -776,6 +782,14 @@ static struct sg_table *copy_alloc_sg_table(struct sg_table *sgt_src)
+ 	struct scatterlist *sgl_src, *sgl_dst;
+ 	int ret, i;
+ 
++	/* DMA-BUF debug wrappers expose DMA segments but hide the backing pages. */
++	if (!sgt_src->orig_nents || !sgt_src->sgl)
++		return ERR_PTR(-EOPNOTSUPP);
++	for_each_sg(sgt_src->sgl, sgl_src, sgt_src->orig_nents, i) {
++		if (!sg_page(sgl_src) || !sgl_src->length)
++			return ERR_PTR(-EOPNOTSUPP);
++	}
++
+ 	sgt_dst = kzalloc(sizeof(*sgt_dst), GFP_KERNEL);
+ 	if (!sgt_dst) {
+ 		ret = -ENOMEM;
+@@ -800,69 +814,6 @@ err_alloc_sgt:
+ 	return ERR_PTR(ret);
+ }
+ 
+-/**
+- * gcip_mapping_dmabuf_no_kernel_map() - Handle DMA_ATTR_NO_KERNEL_MAPPING dmabuf mappings.
+- *
+- * @dmabuf_mapping: The gcip_dmabuf_mapping being mapped.
+- * @iova: If non-zero map to this (client domain) IOVA; if zero allocate a new IOVA.
+- * @client_context_map_flags: gcip_map_flags to use for the client context mapping.
+- *
+- * Return: zero on success, or a negative errno.
+- */
+-static int gcip_mapping_dmabuf_no_kernel_map(struct gcip_dmabuf_mapping *dmabuf_mapping,
+-					     dma_addr_t iova, u64 client_context_map_flags)
+-{
+-	struct gcip_mapping *mapping = &dmabuf_mapping->mapping;
+-	struct device *dev = mapping->domain->dev;
+-	struct iommu_domain *default_domain = iommu_get_domain_for_dev(dev);
+-	dma_addr_t default_domain_iova = sg_dma_address(dmabuf_mapping->sgt_default->sgl);
+-	phys_addr_t paddr;
+-	int ret;
+-
+-	if (!default_domain) {
+-		dev_err(dev, "no-kernel-map dmabuf default domain lookup failed");
+-		return -ENODEV;
+-	}
+-
+-	if (dmabuf_mapping->sgt_default->orig_nents != 1 ||
+-	    sg_dma_len(dmabuf_mapping->sgt_default->sgl) != mapping->size) {
+-		dev_err(dev,
+-			"no-kernel-map dmabuf scatterlist verify failed: size=%u orig_nents=%u",
+-			sg_dma_len(dmabuf_mapping->sgt_default->sgl),
+-			dmabuf_mapping->sgt_default->orig_nents);
+-		return -EIO;
+-	}
+-
+-	paddr = iommu_iova_to_phys(default_domain, default_domain_iova);
+-	if (!paddr) {
+-		dev_err(dev, "no-kernel-map dmabuf physaddr lookup failed iova=%pad",
+-			&default_domain_iova);
+-		return -EIO;
+-	}
+-
+-	mapping->device_address = iova;
+-	if (!mapping->device_address) {
+-		mapping->device_address = gcip_iommu_alloc_iova(mapping->domain, mapping->size,
+-								mapping->gcip_map_flags);
+-		if (!mapping->device_address) {
+-			dev_err(dev, "no-kernel-map dmabuf IOVA alloc failed size=%zu",
+-				mapping->size);
+-			return -ENOSPC;
+-		}
+-	}
+-
+-	ret = gcip_iommu_map(mapping->domain, mapping->device_address, paddr, mapping->size,
+-			     client_context_map_flags);
+-	if (ret) {
+-		dev_err(dev, "no-kernel-map dmabuf client domain map failed: %d", ret);
+-		if (!iova)
+-			gcip_iommu_free_iova(mapping->domain, mapping->device_address,
+-					     mapping->size);
+-	}
+-
+-	return ret;
+-}
+-
+ /**
+  * gcip_mapping_dmabuf_map_sgt_to_iova() - Prepare the sg_table of a dmabuf and map it to the
+  *                                         domain at the given IOVA (or a new IOVA if zero).
+@@ -878,8 +829,22 @@ static int gcip_mapping_dmabuf_map_sgt_to_iova(struct gcip_dmabuf_mapping *dmabu
+ 	struct gcip_mapping *mapping = &dmabuf_mapping->mapping;
+ 	struct device *dev = mapping->domain->dev;
+ 	u64 client_context_map_flags;
++	unsigned long attrs = GCIP_MAP_FLAGS_GET_DMA_ATTR(mapping->gcip_map_flags);
++	int nents_mapped;
+ 	int ret;
+ 
++	/*
++	 * Only importer flags are visible. Exporter-only uncached, privileged
++	 * and no-kernel-mapping properties cannot be detected through dma_buf_attachment.
++	 */
++	if (attrs & (DMA_ATTR_PRIVILEGED | DMA_ATTR_NO_KERNEL_MAPPING))
++		return -EOPNOTSUPP;
++#ifdef DMA_ATTR_NO_CACHE
++	if (attrs & DMA_ATTR_NO_CACHE)
++		return -EOPNOTSUPP;
++#endif
++
++
+ 	dmabuf_mapping->sgt_default = gcip_mapping_dmabuf_sgt_create(
+ 		dev, dmabuf_mapping->dma_buf, &mapping->gcip_map_flags,
+ 		&dmabuf_mapping->dma_buf_attachment);
+@@ -894,21 +859,6 @@ static int gcip_mapping_dmabuf_map_sgt_to_iova(struct gcip_dmabuf_mapping *dmabu
+ 		return 0;
+ 	}
+ 
+-	/*
+-	 * If DMA_ATTR_PRIVILEGED or DMA_ATTR_NO_CACHE are set in the attrs provided by the heap
+-	 * exporter then this mapping is from the system-uncached heap. That attr signalled the
+-	 * SysMMU/SMMU driver to remove shareability/IOMMU_CACHE from the default domain mapping
+-	 * (if it was requested), since this is invalid (and tends to hit bogus AP cache lines).
+-	 * Also turn off coherency/IOMMU_CACHE in our per-context mapping.
+-	 */
+-#if defined(DMA_ATTR_NO_CACHE)
+-	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs &
+-	    (DMA_ATTR_NO_CACHE | DMA_ATTR_PRIVILEGED))
+-#else
+-	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_PRIVILEGED)
+-#endif
+-		mapping->gcip_map_flags &= ~BIT(GCIP_MAP_FLAGS_DMA_COHERENT_OFFSET);
+-
+ 	/*
+ 	 * Force SKIP_CPU_SYNC for the per-context mapping.  If SKIP_CPU_SYNC was set by the dma-buf
+ 	 * exporter, or requested by IP client, then we don't need CMOs for our client context
+@@ -920,35 +870,24 @@ static int gcip_mapping_dmabuf_map_sgt_to_iova(struct gcip_dmabuf_mapping *dmabu
+ 	client_context_map_flags = mapping->gcip_map_flags |
+ 				   (DMA_ATTR_SKIP_CPU_SYNC << GCIP_MAP_FLAGS_DMA_ATTR_OFFSET);
+ 
+-	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_NO_KERNEL_MAPPING) {
+-		ret = gcip_mapping_dmabuf_no_kernel_map(dmabuf_mapping, iova,
+-							client_context_map_flags);
+-		if (ret)
+-			goto err_destroy_sgt;
+-		mapping->sgt = NULL;
+-	} else {
+-		int nents_mapped;
+-
+-		mapping->sgt = copy_alloc_sg_table(dmabuf_mapping->sgt_default);
+-		if (IS_ERR(mapping->sgt)) {
+-			ret = PTR_ERR(mapping->sgt);
+-			dev_err(mapping->domain->dev,
+-				"Failed to copy sg_table for client domain: %d", ret);
+-			goto err_destroy_sgt;
+-		}
+-
+-		nents_mapped = gcip_iommu_domain_map_sgt_to_iova(mapping->domain, mapping->sgt,
+-								 iova, &client_context_map_flags);
+-		if (!nents_mapped) {
+-			ret = -ENOSPC;
+-			dev_err(mapping->domain->dev, "Failed to map dmabuf to client domain: %d",
+-				ret);
+-			goto err_free_client_sgt;
+-		}
++	mapping->sgt = copy_alloc_sg_table(dmabuf_mapping->sgt_default);
++	if (IS_ERR(mapping->sgt)) {
++		ret = PTR_ERR(mapping->sgt);
++		dev_err(mapping->domain->dev,
++			"Failed to copy sg_table for client domain: %d", ret);
++		goto err_destroy_sgt;
++	}
+ 
+-		mapping->device_address = sg_dma_address(mapping->sgt->sgl);
++	nents_mapped = gcip_iommu_domain_map_sgt_to_iova(mapping->domain, mapping->sgt,
++							 iova, &client_context_map_flags);
++	if (!nents_mapped) {
++		ret = -ENOSPC;
++		dev_err(mapping->domain->dev, "Failed to map dmabuf to client domain: %d", ret);
++		goto err_free_client_sgt;
+ 	}
+ 
++	mapping->device_address = sg_dma_address(mapping->sgt->sgl);
++
+ 	mapping->alloced_iova = iova ? 0 : mapping->device_address;
+ 	return 0;
+ 
+@@ -971,6 +910,9 @@ struct gcip_mapping *gcip_mapping_dmabuf_map_to_iova(struct gcip_iommu_domain *d
+ 	struct gcip_mapping *mapping;
+ 	int ret;
+ 
++	if (gcip_map_flags & GCIP_MAP_FLAGS_INVALID)
++		return ERR_PTR(-EINVAL);
++
+ 	dmabuf_mapping = kzalloc(sizeof(*dmabuf_mapping), GFP_KERNEL);
+ 	if (!dmabuf_mapping)
+ 		return ERR_PTR(-ENOMEM);
+@@ -1124,21 +1066,12 @@ static void gcip_mapping_dmabuf_unmap(struct gcip_mapping *mapping)
+ 			mapping->gcip_map_flags |
+ 			(DMA_ATTR_SKIP_CPU_SYNC << GCIP_MAP_FLAGS_DMA_ATTR_OFFSET);
+ 
+-		if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs &
+-		    DMA_ATTR_NO_KERNEL_MAPPING) {
+-			/* We only have a single contiguous range to unmap. */
+-			gcip_iommu_unmap(mapping->domain, mapping->device_address, mapping->size);
+-			if (mapping->alloced_iova)
+-				gcip_iommu_free_iova(mapping->domain, mapping->alloced_iova,
+-						     mapping->size);
+-		} else {
+-			if (mapping->alloced_iova)
+-				gcip_iommu_domain_unmap_sgt(mapping->domain, mapping->sgt,
+-							    client_context_map_flags);
+-			else
+-				gcip_iommu_domain_unmap_sgt_from_iova(mapping->domain, mapping->sgt,
+-								      client_context_map_flags);
+-		}
++		if (mapping->alloced_iova)
++			gcip_iommu_domain_unmap_sgt(mapping->domain, mapping->sgt,
++						    client_context_map_flags);
++		else
++			gcip_iommu_domain_unmap_sgt_from_iova(mapping->domain, mapping->sgt,
++							      client_context_map_flags);
+ 
+ 		if (mapping->sgt) {
+ 			sg_free_table(mapping->sgt);
+@@ -1176,20 +1109,13 @@ void gcip_mapping_dmabuf_show(struct gcip_mapping *mapping, struct seq_file *s)
+ {
+ 	static const char *dma_dir_tbl[4] = { "rw", "r", "w", "?" };
+ 	struct gcip_dmabuf_mapping *dmabuf_mapping = to_dmabuf_mapping(mapping);
+-	phys_addr_t pa = 0;
+ 	unsigned long attrs = GCIP_MAP_FLAGS_GET_DMA_ATTR(mapping->gcip_map_flags);
+ 
+-	if (dmabuf_mapping->dma_buf_attachment->dma_map_attrs & DMA_ATTR_NO_KERNEL_MAPPING)
+-		pa = iommu_iova_to_phys(mapping->domain->domain, mapping->device_address);
+-	else
+-		pa = sg_phys(mapping->sgt->sgl);
+-
+ 	seq_printf(s, "  %pad %lu %s %s %pad", &mapping->device_address,
+ 		   DIV_ROUND_UP(mapping->size, PAGE_SIZE), dma_dir_tbl[mapping->dir],
+ 		   dmabuf_mapping->dma_buf->exp_name,
+ 		   &sg_dma_address(dmabuf_mapping->sgt_default->sgl));
+ 	entry_show_dma_addrs(mapping, s);
+-	seq_printf(s, " %pap", &pa);
+ 	seq_printf(s, " %c%c%c\n",
+ 		   GCIP_MAP_FLAGS_GET_DMA_COHERENT(mapping->gcip_map_flags) ? 'C' : '.',
+ 		   attrs & DMA_ATTR_SKIP_CPU_SYNC ? 'S' : '.',
+@@ -1203,10 +1129,10 @@ size_t gcip_mapping_dmabuf_hiorder_size(struct gcip_mapping *mapping)
+ 	int i;
+ 	size_t ret = 0;
+ 
+-	for_each_sg(dmabuf_mapping->sgt_default->sgl, sgl, dmabuf_mapping->sgt_default->orig_nents,
++	for_each_sg(dmabuf_mapping->sgt_default->sgl, sgl, dmabuf_mapping->sgt_default->nents,
+ 		    i)
+-		if (sgl->length >= SZ_2M)
+-			ret += sgl->length;
++		if (sg_dma_len(sgl) >= SZ_2M)
++			ret += sg_dma_len(sgl);
+ 
+ 	return ret;
+ }
+diff --git a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-thermal.c b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+index da816d6..9f0d7d7 100755
+--- a/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
++++ b/edgetpu/gcip-kernel-driver/drivers/gcip/gcip-thermal.c
+@@ -14,6 +14,7 @@
+ 
+ #include <gcip/gcip-config.h>
+ #include <gcip/gcip-pm.h>
++#include <gcip/gcip-status-code.h>
+ #include <gcip/gcip-thermal.h>
+ 
+ #define OF_DATA_NUM_MAX (GCIP_THERMAL_MAX_NUM_STATES * 2)
+@@ -52,42 +53,55 @@ static int gcip_thermal_get_cur_state(struct thermal_cooling_device *cdev, unsig
+ 	return 0;
+ }
+ 
+-static int gcip_thermal_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
++static int gcip_thermal_apply_vote(struct gcip_thermal *thermal, int voter, unsigned long state)
+ {
+-	struct gcip_thermal *thermal = cdev->devdata;
+ 	int i, ret = 0;
+-	bool got_pm = false;
+-
+-	if (state >= thermal->num_states) {
+-		dev_err(thermal->dev, "Invalid thermal cooling state %lu\n", state);
+-		return -EINVAL;
+-	}
+ 
++	/* Serialize with firmware restore and the subsequent PM count increment. */
++	gcip_pm_lock(thermal->pm);
+ 	mutex_lock(&thermal->lock);
+-
+-	thermal->vote[GCIP_THERMAL_COOLING_DEVICE] = state;
++	thermal->vote[voter] = state;
+ 	for (i = 0; i < GCIP_THERMAL_MAX_NUM_VOTERS; i++)
+ 		state = max(state, thermal->vote[i]);
+ 
+-	if (state == thermal->state)
++	if (state == thermal->state && !thermal->rate_pending)
+ 		goto out;
+ 
+-	got_pm = !gcip_pm_get_if_powered(thermal->pm, false);
+-	if (got_pm)
++	if (thermal->device_suspended || !thermal->enabled) {
++		thermal->state = state;
++		thermal->rate_pending = true;
++		goto out;
++	}
++
++	if (gcip_pm_is_powered(thermal->pm))
+ 		ret = thermal->set_rate(thermal->data, state_map[state].rate);
+ 
+-	if (ret)
++	/* Remember the requested limit even if firmware rejects it. */
++	thermal->state = state;
++	thermal->rate_pending = ret != 0;
++	if (ret) {
+ 		dev_err(thermal->dev, "Failed to set thermal cooling state: %d\n", ret);
+-	else
+-		thermal->state = state;
++		if (ret > 0)
++			ret = gcip_status_code_convert_to_errno(ret);
++	}
+ out:
+ 	mutex_unlock(&thermal->lock);
+-	if (got_pm)
+-		gcip_pm_put_async(thermal->pm);
+-
++	gcip_pm_unlock(thermal->pm);
+ 	return ret;
+ }
+ 
++static int gcip_thermal_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
++{
++	struct gcip_thermal *thermal = cdev->devdata;
++
++	if (state >= thermal->num_states) {
++		dev_err(thermal->dev, "Invalid thermal cooling state %lu\n", state);
++		return -EINVAL;
++	}
++
++	return gcip_thermal_apply_vote(thermal, GCIP_THERMAL_COOLING_DEVICE, state);
++}
++
+ static int gcip_thermal_rate2power_internal(struct gcip_thermal *thermal, unsigned long rate,
+ 					    u32 *power)
+ {
+@@ -117,11 +131,12 @@ static int gcip_thermal_get_requested_power(struct thermal_cooling_device *cdev,
+ 		return 0;
+ 	}
+ 
+-	mutex_lock(&thermal->lock);
+-
++	/*
++	 * Do not hold thermal->lock here: get_rate() may take the PM lock, and vote
++	 * updates take the PM lock first. The PM reference keeps the block powered.
++	 */
+ 	ret = thermal->get_rate(thermal->data, &rate);
+ 
+-	mutex_unlock(&thermal->lock);
+ 	gcip_pm_put_async(thermal->pm);
+ 
+ 	if (ret)
+@@ -176,18 +191,6 @@ static const struct thermal_cooling_device_ops gcip_thermal_ops = {
+ 	.power2state = gcip_thermal_power2state,
+ };
+ 
+-/* This API was removed, but Android still uses it to update thermal request. */
+-void thermal_cdev_update(struct thermal_cooling_device *cdev);
+-
+-static void gcip_thermal_update(struct gcip_thermal *thermal)
+-{
+-	struct thermal_cooling_device *cdev = thermal->cdev;
+-
+-	cdev->updated = false;
+-
+-	thermal_cdev_update(cdev);
+-}
+-
+ static ssize_t user_vote_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct gcip_thermal *thermal = to_gcip_thermal(dev);
+@@ -220,13 +223,9 @@ static ssize_t user_vote_store(struct device *dev, struct device_attribute *attr
+ 	if (state >= thermal->num_states)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&thermal->lock);
+-	thermal->vote[GCIP_THERMAL_SYSFS] = state;
+-	mutex_unlock(&thermal->lock);
+-
+-	gcip_thermal_update(thermal);
++	ret = gcip_thermal_apply_vote(thermal, GCIP_THERMAL_SYSFS, state);
+ 
+-	return count;
++	return ret ? ret : count;
+ }
+ 
+ static DEVICE_ATTR_RW(user_vote);
+@@ -248,16 +247,13 @@ static int gcip_thermal_notifier(struct notifier_block *nb, unsigned long rate,
+ {
+ 	struct gcip_thermal *thermal = container_of(nb, struct gcip_thermal, nb);
+ 	unsigned long state = gcip_thermal_rate2state(thermal, rate);
++	int ret;
+ 
+ 	dev_dbg(thermal->dev, "Thermal notifier req original: %lu, state: %lu\n", rate, state);
+ 
+-	mutex_lock(&thermal->lock);
+-	thermal->vote[GCIP_THERMAL_NOTIFIER_BLOCK] = state;
+-	mutex_unlock(&thermal->lock);
+-
+-	gcip_thermal_update(thermal);
++	ret = gcip_thermal_apply_vote(thermal, GCIP_THERMAL_NOTIFIER_BLOCK, state);
+ 
+-	return NOTIFY_OK;
++	return notifier_from_errno(ret);
+ }
+ 
+ struct notifier_block *gcip_thermal_get_notifier_block(struct gcip_thermal *thermal)
+@@ -311,8 +307,8 @@ static int gcip_thermal_enable_set(void *data, u64 val)
+ {
+ 	struct gcip_thermal *thermal = (struct gcip_thermal *)data;
+ 	int ret = 0;
+-	bool got_pm = false;
+ 
++	gcip_pm_lock(thermal->pm);
+ 	mutex_lock(&thermal->lock);
+ 
+ 	if (thermal->enabled != (bool)val) {
+@@ -320,12 +316,19 @@ static int gcip_thermal_enable_set(void *data, u64 val)
+ 		 * If the device is not powered, the value will be restored by
+ 		 * gcip_thermal_restore_on_powering in next fw boot.
+ 		 */
+-		got_pm = !gcip_pm_get_if_powered(thermal->pm, false);
+-		if (got_pm)
++		if (thermal->device_suspended) {
++			ret = -EBUSY;
++			goto out;
++		}
++		if (gcip_pm_is_powered(thermal->pm))
+ 			ret = thermal->control(thermal->data, val);
+ 
+ 		if (!ret) {
+ 			thermal->enabled = val;
++			if (val && gcip_pm_is_powered(thermal->pm)) {
++				ret = thermal->set_rate(thermal->data, state_map[thermal->state].rate);
++				thermal->rate_pending = ret != 0;
++			}
+ 			dev_info_ratelimited(thermal->dev, "%s thermal control",
+ 					     thermal->enabled ? "Enable" : "Disable");
+ 		} else {
+@@ -334,10 +337,11 @@ static int gcip_thermal_enable_set(void *data, u64 val)
+ 		}
+ 	}
+ 
++out:
+ 	mutex_unlock(&thermal->lock);
+-
+-	if (got_pm)
+-		gcip_pm_put_async(thermal->pm);
++	gcip_pm_unlock(thermal->pm);
++	if (ret > 0)
++		ret = gcip_status_code_convert_to_errno(ret);
+ 	return ret;
+ }
+ 
+@@ -400,15 +404,18 @@ static int gcip_thermal_cooling_register(struct gcip_thermal *thermal, const cha
+ 		dev_warn(thermal->dev, "Failed to find thermal cooling node: %s\n",
+ 			 node_name ? node_name : "");
+ 
+-	thermal->cdev = thermal_of_cooling_device_register(node, type, thermal, &gcip_thermal_ops);
++	thermal->cdev = thermal_of_cooling_device_register(node, 0, type, thermal,
++							   &gcip_thermal_ops);
+ 	/* OK to call it even if @node is NULL. */
+ 	of_node_put(node);
+ 	if (IS_ERR(thermal->cdev))
+ 		return PTR_ERR(thermal->cdev);
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_user_vote);
+-	if (ret)
++	if (ret) {
+ 		thermal_cooling_device_unregister(thermal->cdev);
++		return ret;
++	}
+ 
+ 	ret = device_create_file(&thermal->cdev->device, &dev_attr_state2power_table);
+ 	if (ret)
+@@ -422,7 +429,7 @@ struct gcip_thermal *gcip_thermal_create(const struct gcip_thermal_args *args)
+ 	struct gcip_thermal *thermal;
+ 	int ret;
+ 
+-	if (!args->dev || !args->get_rate || !args->set_rate || !args->control)
++	if (!args->dev || !args->pm || !args->get_rate || !args->set_rate || !args->control)
+ 		return ERR_PTR(-EINVAL);
+ 
+ 	thermal = devm_kzalloc(args->dev, sizeof(*thermal), GFP_KERNEL);
+@@ -459,11 +466,11 @@ struct gcip_thermal *gcip_thermal_create(const struct gcip_thermal_args *args)
+ int gcip_thermal_suspend_device(struct gcip_thermal *thermal)
+ {
+ 	int ret = 0;
+-	bool got_pm;
+ 
+ 	if (IS_ERR_OR_NULL(thermal))
+ 		return 0;
+ 
++	gcip_pm_lock(thermal->pm);
+ 	mutex_lock(&thermal->lock);
+ 
+ 	/*
+@@ -471,42 +478,42 @@ int gcip_thermal_suspend_device(struct gcip_thermal *thermal)
+ 	 * because we still want to prevent the client from using device.
+ 	 */
+ 	thermal->device_suspended = true;
+-	got_pm = !gcip_pm_get_if_powered(thermal->pm, false);
+-	if (got_pm)
++	if (gcip_pm_is_powered(thermal->pm))
+ 		ret = thermal->set_rate(thermal->data, 0);
+ 
+ 	mutex_unlock(&thermal->lock);
+-	if (got_pm)
+-		gcip_pm_put_async(thermal->pm);
+-
++	gcip_pm_unlock(thermal->pm);
++	if (ret > 0)
++		ret = gcip_status_code_convert_to_errno(ret);
+ 	return ret;
+ }
+ 
+ int gcip_thermal_resume_device(struct gcip_thermal *thermal)
+ {
+ 	int ret = 0;
+-	bool got_pm;
+ 
+ 	if (IS_ERR_OR_NULL(thermal))
+ 		return 0;
+ 
++	gcip_pm_lock(thermal->pm);
+ 	mutex_lock(&thermal->lock);
+ 
+-	got_pm = !gcip_pm_get_if_powered(thermal->pm, false);
+-	if (got_pm)
++	if (gcip_pm_is_powered(thermal->pm))
+ 		ret = thermal->set_rate(thermal->data, state_map[thermal->state].rate);
+ 
+ 	/*
+ 	 * Unlike gcip_thermal_suspend_device(), only sets the device as resumed if the request is
+ 	 * fulfilled.
+ 	 */
+-	if (!ret)
++	if (!ret) {
+ 		thermal->device_suspended = false;
++		thermal->rate_pending = false;
++	}
+ 
+ 	mutex_unlock(&thermal->lock);
+-	if (got_pm)
+-		gcip_pm_put_async(thermal->pm);
+-
++	gcip_pm_unlock(thermal->pm);
++	if (ret > 0)
++		ret = gcip_status_code_convert_to_errno(ret);
+ 	return ret;
+ }
+ 
+@@ -515,7 +522,7 @@ bool gcip_thermal_is_device_suspended(struct gcip_thermal *thermal)
+ 	if (IS_ERR_OR_NULL(thermal))
+ 		return false;
+ 
+-	return thermal->device_suspended;
++	return READ_ONCE(thermal->device_suspended);
+ }
+ 
+ int gcip_thermal_restore_on_powering(struct gcip_thermal *thermal)
+@@ -527,14 +534,17 @@ int gcip_thermal_restore_on_powering(struct gcip_thermal *thermal)
+ 
+ 	mutex_lock(&thermal->lock);
+ 
+-	if (!thermal->enabled)
+-		ret = thermal->control(thermal->data, thermal->enabled);
+-	else if (thermal->device_suspended)
++	if (thermal->device_suspended)
+ 		ret = thermal->set_rate(thermal->data, 0);
+-	else if (thermal->state)
++	else if (!thermal->enabled)
++		ret = thermal->control(thermal->data, thermal->enabled);
++	else if (thermal->state || thermal->rate_pending)
+ 		/* Skips state 0 since it's the default thermal state. */
+ 		ret = thermal->set_rate(thermal->data, state_map[thermal->state].rate);
+ 
++	if (ret > 0)
++		ret = gcip_status_code_convert_to_errno(ret);
++	thermal->rate_pending = ret != 0;
+ 	mutex_unlock(&thermal->lock);
+ 
+ 	return ret;
+diff --git a/edgetpu/gcip-kernel-driver/include/gcip/gcip-iommu.h b/edgetpu/gcip-kernel-driver/include/gcip/gcip-iommu.h
+index f0934d0..d1f3b40 100755
+--- a/edgetpu/gcip-kernel-driver/include/gcip/gcip-iommu.h
++++ b/edgetpu/gcip-kernel-driver/include/gcip/gcip-iommu.h
+@@ -59,6 +59,7 @@
+ #define GCIP_MAP_MASK_DMA_ATTR GCIP_MAP_MASK(DMA_ATTR)
+ #define GCIP_MAP_MASK_RESTRICT_IOVA GCIP_MAP_MASK(RESTRICT_IOVA)
+ #define GCIP_MAP_MASK_MMIO GCIP_MAP_MASK(MMIO)
++#define GCIP_MAP_FLAGS_INVALID BIT_ULL(63)
+ 
+ /* Get functions of gcip_map_flags. */
+ #define GCIP_MAP_FLAGS_GET_VALUE(ATTR, flags) \
+@@ -332,7 +333,7 @@ gcip_iommu_get_domain_for_dev_from_pool(struct device *dev, enum gcip_iommu_doma
+  * If the direction is DMA_FROM_DEVICE(WO), it will be adjusted to DMA_BIDIRECTIONAL(RW).
+  * If the direction is DMA_NONE, it will be adjusted to DMA_TO_DEVICE(RO).
+  *
+- * Return: The encoded gcip_map_flags.
++ * Return: The encoded gcip_map_flags, or GCIP_MAP_FLAGS_INVALID if the attributes do not fit.
+  */
+ u64 gcip_iommu_encode_gcip_map_flags(enum dma_data_direction dir, bool coherent,
+ 				     unsigned long dma_attrs, bool restrict_iova, bool mmio);
+diff --git a/edgetpu/gcip-kernel-driver/include/gcip/gcip-thermal.h b/edgetpu/gcip-kernel-driver/include/gcip/gcip-thermal.h
+index 53b4325..21366af 100755
+--- a/edgetpu/gcip-kernel-driver/include/gcip/gcip-thermal.h
++++ b/edgetpu/gcip-kernel-driver/include/gcip/gcip-thermal.h
+@@ -36,14 +36,13 @@ struct gcip_thermal {
+ 	/*
+ 	 * Lock to protect the struct members listed below.
+ 	 *
+-	 * Note that since the request of thermal state adjusting might happen during power state
+-	 * transitions (i.e., another thread calling gcip_thermal_restore_on_powering() with pm lock
+-	 * held), one must either use the non-blocking gcip_pm_get_if_powered() or make sure there
+-	 * won't be any new power transition after holding this thermal lock to prevent deadlock.
++	 * Vote writers take the PM lock first, matching firmware restore.
++	 * Never acquire the PM mutex while holding this lock.
+ 	 */
+ 	struct mutex lock;
+ 	unsigned long num_states;
+ 	unsigned long state;
++	bool rate_pending;
+ 	unsigned long vote[GCIP_THERMAL_MAX_NUM_VOTERS];
+ 	bool device_suspended;
+ 	bool enabled;

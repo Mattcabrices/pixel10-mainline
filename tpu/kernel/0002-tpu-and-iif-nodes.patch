@@ -1,0 +1,143 @@
+diff --git a/arch/arm64/boot/dts/exynos/google/lga.dtsi b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+index 0d3d89bed..94da26c2b 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -2640,6 +2640,79 @@ tpu_smmu: iommu@36200000 {
+ 			status = "disabled";
+ 		};
+ 
++		sswrp_tpu: sswrp-tpu@36000000 {
++			compatible = "simple-bus";
++			#address-cells = <1>;
++			#size-cells = <1>;
++			ranges = <0x0 0x0 0x36000000 0xac1000>;
++
++			tpu_iovas_resv: tpu-iovas-resv {
++				iommu-addresses = <&edgetpu 0x0 0x18000000>;
++			};
++
++			edgetpu: buenos@500000 {
++				compatible = "google,edgetpu-laguna";
++				reg = <0x500000 0x541000>, <0x9000 0xb2e4>;
++				reg-names = "top", "lpcm";
++				#dma-address-cells = <1>;
++				#dma-size-cells = <2>;
++				gcip-dma-window = <0x84000000 0xf 0x7bf00000>;
++				pasid-num-bits = <4>;
++				iommus = <&tpu_smmu 0x00>, <&tpu_smmu 0x10>, <&tpu_smmu 0x20>,
++					 <&tpu_smmu 0x30>, <&tpu_smmu 0x40>, <&tpu_smmu 0x50>,
++					 <&tpu_smmu 0x60>, <&tpu_smmu 0x70>, <&tpu_smmu 0x80>,
++					 <&tpu_smmu 0x90>;
++				interrupts = <GIC_SPI 169 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 170 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 171 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 172 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 175 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 176 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 177 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 178 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 179 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 180 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 181 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 214 IRQ_TYPE_LEVEL_HIGH 0>,
++					     <GIC_SPI 215 IRQ_TYPE_LEVEL_HIGH 0>;
++				interrupt-names = "mbox_0", "mbox_1", "mbox_2", "mbox_3",
++						  "mbox_4", "mbox_5", "mbox_6", "mbox_7",
++						  "mbox_8", "mbox_9", "mbox_10", "mbox_11",
++						  "mbox_12", "mbox_13", "wdt_0", "wdt_1";
++				power-domains = <&sswrp_tpu_pd>;
++				memory-region = <&tpu_fw_reserved &tpu_iovas_resv>;
++				gsa-device = <&gsa>;
++				iif-device = <&iif>;
++				use-kernel-vii;
++				/* kHz, mW */
++				gcip-dvfs-table-size = <16 2>;
++				gcip-dvfs-table = <1286400 7964>,
++						  <1209600 6911>,
++						  <1113600 5604>,
++						  <1036800 4914>,
++						  <960000 4257>,
++						  <883200 3724>,
++						  <825600 3303>,
++						  <768000 3038>,
++						  <691200 2627>,
++						  <595200 2154>,
++						  <480000 1678>,
++						  <403200 1323>,
++						  <288000 897>,
++						  <192000 613>,
++						  <134400 471>,
++						  <38400 213>;
++				status = "disabled";
++
++				tpu_cooling: tpu-cooling {
++					#cooling-cells = <2>;
++				};
++			};
++		};
++
+ 		gpu_pf_state: clock-controller@34813000 {
+ 			compatible = "google,lga-gpu-pf-state";
+ 			reg = <0x0 0x34813000 0x0 0xc>,
+@@ -3133,6 +3206,13 @@ gsa_ap_0_mba: mailbox@e010000 {
+ 		};
+ 	};
+ 
++	iif: iif {
++		compatible = "google,iif";
++		iif-fence-wait-table-region = <&iif_wait_table_reserved>;
++		iif-fence-signal-table-region = <&iif_signal_table_reserved>;
++		status = "disabled";
++	};
++
+ 	gsa: gsa {
+ 		compatible = "google,lga-gsa";
+ 		log-region = <&gsa_reserved_log>;
+@@ -3370,6 +3450,44 @@ map3 {
+ 			};
+ 		};
+ 
++		tpu-thermal {
++			polling-delay-passive = <250>;
++			polling-delay = <1000>;
++			thermal-sensors = <&tmu_thermal 5>;
++
++			trips {
++				tpu_trip0: tpu-trip0 {
++					temperature = <68000>;
++					hysteresis = <3000>;
++					type = "passive";
++				};
++
++				tpu_trip1: tpu-trip1 {
++					temperature = <78000>;
++					hysteresis = <3000>;
++					type = "passive";
++				};
++
++				tpu_crit: tpu-crit {
++					temperature = <102000>;
++					hysteresis = <5000>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&tpu_trip0>;
++					cooling-device = <&tpu_cooling 1 12>;
++				};
++
++				map1 {
++					trip = <&tpu_trip1>;
++					cooling-device = <&tpu_cooling THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
+ 		mem-thermal {
+ 			polling-delay-passive = <250>;
+ 			polling-delay = <1000>;

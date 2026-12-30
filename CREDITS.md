@@ -34,7 +34,9 @@ or missing, please open an issue and it will be fixed.
 - **David Smith** ([davidsilvasmith](https://github.com/davidsilvasmith)): the BCM4390 Wi-Fi scan fixes our test kernel uses.
 - **Imagination Technologies** and the **Mesa** project: the upstream PowerVR kernel and Vulkan
   drivers. **The Linux kernel developers**: everything underneath.
-- **Google**: the released Pixel kernel sources and device trees used as a reference.
+- **Google**: the TPU driver (`buenos`), its fence driver (IIF) and the GSA code that `tpu/` ports, and the released Pixel
+  kernel sources and device trees used as a reference.
+- **[GrapheneOS](https://github.com/GrapheneOS/kernel_pixel)**: the public copy of those sources that the TPU port is built from.
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** and the **Qwen** team: the AI runtime and model.
 - **libdrm**, **QEMU**, **Alpine Linux** and **Arch Linux**: used to build, rehearse and run the tests.
 
@@ -43,6 +45,9 @@ or missing, please open an issue and it will be fixed.
 `gpu/normal/normal.patch` includes DominicBoettger's fixes from PR 495, unchanged, in
 `pvr_ccb.c`, `pvr_ccb.h`, `pvr_job.c`, `pvr_queue.c` and `pvr_vm.c`. Only the changes to
 `pvr_laguna.c` and `pvr_power.c` come from this project.
+
+`tpu/driver/goog-mba-cpm-iface.h` is Google's file, unchanged. The patches in `tpu/driver/` change Google's driver, and
+`tpu/kernel/` follows Google's GSA code and device tree, on top of the GSA driver by Derek Ross, Ryan Saari and W4HO-ham.
 
 All patches also contain surrounding lines of the original kernel files, which belong to
 their authors.
@@ -58,7 +63,9 @@ who made the decisions, approved each phone test and handled the phone.
 - **Grok**: wrote `bluetooth/bt_uart_on.c` and `bluetooth/bt_nodes_on.c`, and drew the pictures in `screenshots/`. Claude
   reviewed and tested the modules, added failure handling to the second, and relabeled the heat chart.
 - **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
-- **Codex**, **DeepSeek** and other AI tools: research, drafts and reviews.
+- **DeepSeek**: ported the TPU driver to this kernel and reviewed it. **Codex** added the GSA calls and most of the later fixes.
+  Claude wrote the device tree nodes and test modules, fixed a deadlock, built it all and ran the phone tests.
+- Other AI tools: research, drafts and reviews.
 
 AI-written code can be wrong in ways that testing misses. The patches carry no `Signed-off-by`
 because they have not been through the human review that line stands for.
@@ -66,6 +73,7 @@ because they have not been through the human review that line stands for.
 ## Licenses
 
 - Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change.
-- `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/`, `tools/`, `bluetooth/bt-test.c` and the documents: MIT.
+- `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/`, `tools/`, `bluetooth/bt-test.c`,
+  `tpu/driver/build.sh`, `tpu/tests/tpu_stress.cpp` and the documents: MIT.
 
 Full texts are in `LICENSES/`. Linked projects have their own licenses.

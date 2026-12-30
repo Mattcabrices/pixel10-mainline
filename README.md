@@ -33,7 +33,7 @@ written by AI.
 | Bluetooth | **Works in a test:** BCM4390B1 over its direct serial port, firmware loaded, classic and low energy scans find devices, survives a full power cycle. Switched on by hand. Pairing and sound not tested. See `bluetooth/` |
 | GPU AI | Correct answers, but slower than the CPU |
 | GPU drawing, heavy load, heat | **Not tested** |
-| TPU | Runs a small model (Qwen2.5 1.5B, 8-bit) in tests. Not included here yet |
+| TPU | **Runs a small model in tests:** Qwen2.5 1.5B, 8-bit, 201.5 tokens/s reading and 8.4 writing at 50 °C. The driver port is in `tpu/`. Read its safety rules first |
 
 ### Talking to the AI on the phone
 
@@ -90,6 +90,7 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 | `ai/harness/` | The coding assistant: chat program for the PC, and the locked room its commands run in on the phone |
 | `ai/pulse/` | A status card program written by Qwen on the phone itself, and the picture it made |
 | `bluetooth/` | Test module and scan tool for the Bluetooth bring-up, with results so far |
+| `tpu/` | Port of Google's TPU driver, with the device tree nodes, test modules and safety rules |
 | `screenshots/` | Two photos of the phone. The others are pictures made from the logs |
 | `power/` | Stops charging at a chosen battery level |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |

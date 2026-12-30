@@ -66,6 +66,23 @@
 !/bluetooth/bt_nodes_on.c
 !/bluetooth/bt_uart_on.c
 
+!/tpu/
+/tpu/*
+!/tpu/README.md
+!/tpu/driver/
+!/tpu/kernel/
+!/tpu/smmu-test/
+/tpu/smmu-test/*
+!/tpu/smmu-test/tpu-smmu.c
+!/tpu/image-17/
+/tpu/image-17/*
+!/tpu/image-17/nodes/
+/tpu/image-17/nodes/*
+!/tpu/image-17/nodes/tpu-nodes-on.c
+!/tpu/tests/
+/tpu/tests/*
+!/tpu/tests/tpu_stress.cpp
+
 !/power/
 /power/*
 !/power/charge_limit.c

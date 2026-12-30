@@ -1,0 +1,43 @@
+diff --git a/edgetpu/edgetpu-firmware.c b/edgetpu/edgetpu-firmware.c
+index 416c044..f88226d 100755
+--- a/edgetpu/edgetpu-firmware.c
++++ b/edgetpu/edgetpu-firmware.c
+@@ -5,6 +5,9 @@
+  * Copyright (C) 2019-2026 Google LLC
+  */
+ 
++#define DEBUG
++#include <linux/atomic.h>
++#include <linux/delay.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
+@@ -65,6 +68,10 @@
+ 	 ((EDGETPU_TELEMETRY_LOG_BUFFER_SIZE + EDGETPU_TELEMETRY_TRACE_BUFFER_SIZE) * \
+ 	  EDGETPU_NUM_CORES))
+ 
++static atomic_t test_starts = ATOMIC_INIT(0);
++static uint test_max_starts = 1;
++module_param(test_max_starts, uint, 0444);
++
+ static char *firmware_name;
+ module_param(firmware_name, charp, 0660);
+ 
+@@ -883,8 +890,17 @@ int edgetpu_firmware_reset_cpu(struct edgetpu_dev *etdev, bool assert_reset)
+ 	if (gcip_image_config_is_ns(image_config)) {
+ 		edgetpu_firmware_reset_cpu_ns(etdev, assert_reset);
+ 	} else if (et_fw->gsa_dev) {
++		/* TEST ONLY: never send a second START, also not from error recovery. */
++		if (!assert_reset && atomic_inc_return(&test_starts) > test_max_starts) {
++			etdev_err(etdev, "TEST: START refused, limit of %u reached\n",
++				  test_max_starts);
++			return -EPERM;
++		}
++		etdev_info(etdev, "TEST: sending %s\n", assert_reset ? "SHUTDOWN" : "START");
++		msleep(100);	/* let the live log leave the phone first */
+ 		ret = gsa_send_tpu_cmd(et_fw->gsa_dev,
+ 				       assert_reset ? GSA_TPU_SHUTDOWN : GSA_TPU_START);
++		etdev_info(etdev, "TEST: GSA answered %d\n", ret);
+ 	} else {
+ 		ret = -ENODEV;
+ 	}

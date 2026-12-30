@@ -1,0 +1,2 @@
+#define CONFIG_BUENOS 1
+#define CONFIG_IIF 1
