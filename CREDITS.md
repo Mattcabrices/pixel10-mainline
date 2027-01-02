@@ -74,7 +74,8 @@ who made the decisions, approved each phone test and handled the phone.
 - **New TPU driver** (`tpu/accel/`): written by **Gemini**, **Grok** and **Codex**. Claude fixed how it handles interrupted programs and tested that version on the phone.
 - **Camera**: **Gemini** wrote the sensor driver and its tests; Claude repaired both, built them and ran them. **Codex** studied how the cameras are powered.
 - **USB replug** (`usb/replug/`): **Codex** wrote the patches. Claude found why they were not enough, added the data switch and the start-up fix, and tested them on the phone.
-- **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first.
+- **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first. For the
+  Bluetooth start, **Grok** wrote an earlier script, and **Gemini** and **Codex** reviewed it.
 - Other AI tools: research, drafts and reviews.
 
 AI-written code can be wrong in ways that testing misses. The patches carry no `Signed-off-by`

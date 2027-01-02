@@ -32,7 +32,7 @@ written by AI.
 | Vibration | Works: the driver loads at start, and buzzes at half strength were felt. See `haptics/` |
 | NFC | The controller switches on and off. Reading a tag is not tested |
 | Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
-| Bluetooth | **Works in a test:** BCM4390B1 over its direct serial port, firmware loaded, classic and low energy scans find devices, survives a full power cycle. Switched on by hand. Pairing and sound not tested. See `bluetooth/` |
+| Bluetooth | **Starts by itself and finds devices:** BCM4390B1 over its direct serial port, up about 91 seconds after start because the firmware loads slowly. Needs Wi-Fi to be connected. Pairing and sound not tested. See `bluetooth/` |
 | GPU AI | Correct answers, but slower than the CPU |
 | GPU drawing, heavy load, heat | **Not tested** |
 | TPU | **Runs a small model in tests:** Qwen2.5 1.5B, 8-bit, 201.5 tokens/s reading and 8.4 writing at 50 °C. The driver port is in `tpu/`. Read its safety rules first |
@@ -103,7 +103,7 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 | `power/charge_limit.c` | Stops charging at a chosen battery level |
 | `usb/replug/` | Makes USB come back after the cable has been unplugged |
 | `power/rt6160/` | Two small fixes for a supply that stayed on after an error, with tests |
-| `tools/startup/` | What the phone runs at start: charge limit, vibration, Wi-Fi, USB cable driver |
+| `tools/startup/` | What the phone runs at start: charge limit, vibration, Wi-Fi, USB cable driver, Bluetooth |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
 | `logs/` | Output of the GPU compute runs and the speed and heat tests |
 

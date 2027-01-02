@@ -10,3 +10,5 @@ wait
 # USB cable driver, so USB comes back after unplugging. Last, with Wi-Fi as the spare route.
 insmod /usr/local/lib/usb/tcpci_maxim_lga.ko && echo "usb-monitor: loaded" > /dev/kmsg
 echo "autostart: done" > /dev/kmsg
+# Bluetooth needs about 80 seconds, so it runs on its own. It skips itself after a crash.
+setsid /usr/local/bin/bt-start auto </dev/null >/dev/null 2>&1 &

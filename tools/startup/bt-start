@@ -1,0 +1,37 @@
+#!/bin/sh
+# Switches Bluetooth on once, after Wi-Fi. Takes about 80 seconds, so run it in the background.
+# Order matters: power lines, then the Bluetooth node, then its serial port. Stops at the first problem and never retries.
+# "bt-start auto" (used at startup) skips Bluetooth if the last session did not end with a clean restart,
+# so a crash here cannot repeat at every start. "bt-start" by hand does not check that.
+# The always-on processor (AoC) must be off: its own Bluetooth route crashes.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+L=/usr/local/lib/bt; T=/proc/device-tree; P=/sys/module/bt_uart_on/parameters/step
+say() { echo "bt-start: $*" > /dev/kmsg; }
+stop() { say "$*, STOP"; exit 1; }
+st() { tr -d '\0' < "$T/$1/status" 2>/dev/null; }
+if [ "$1" = auto ]; then
+	r=$(sed -n 's/^androidboot.bootreason = "\(.*\)"$/\1/p' /proc/bootconfig)
+	case "$r" in ""|*panic*|*watchdog*) stop "skipped, last restart was: ${r:-unknown}";; esac
+	mkdir -p /run/ps; mount -t pstore pstore /run/ps || stop "skipped, cannot read the last log"
+	c=ok; ls /run/ps | grep -q '^dmesg-' && c=crash
+	# No saved log at all is normal after the phone was fully off.
+	f=/run/ps/console-ramoops-0; [ -e $f ] && { tail -n 15 $f | grep -qE 'reboot: (Restarting system|Power down)' || c=unclean; }
+	umount /run/ps
+	[ $c = ok ] || stop "skipped, last session ended: $c"
+fi
+mkdir /run/bt-start 2>/dev/null || { echo "already run in this start"; exit 1; }
+tr '\0' '\n' < $T/compatible | grep -qx google,lga-mustang || stop "not this phone"
+[ "$(st soc/aoc@9000000)" = disabled ] && [ "$(st gsa)" = disabled ] || stop "AoC or GSA is not off"
+[ -s /lib/firmware/brcm/BCM.hcd ] || stop "no firmware"
+# Wi-Fi shares the chip's power, so it has to be up first.
+[ "$(cat /sys/class/net/wlan0/operstate 2>/dev/null)" = up ] || stop "Wi-Fi is not up"
+insmod $L/bt_uart_on.ko step=1 && [ "$(cat $P)" = 1 ] || stop "step 1 failed"
+for s in 2 3; do echo $s > $P && [ "$(cat $P)" = $s ] || stop "step $s failed"; done
+grep -q '^rfkill ' /proc/modules || insmod /usr/local/lib/wifi/rfkill.ko || stop "rfkill did not load"
+for m in kpp ecc ecdh_generic bluetooth btbcm btqca hci_uart; do insmod $L/$m.ko || stop "$m did not load"; done
+i=0; while [ $i -lt 20 ] && [ ! -e /sys/class/bluetooth/hci0 ]; do sleep 1; i=$((i+1)); done
+[ -e /sys/class/bluetooth/hci0 ] || stop "no Bluetooth device"
+say "loading firmware, about 75 seconds"
+timeout 120 bt-test up > /run/bt-start/log 2>&1 || stop "did not come up"
+grep -q "hci0: UP" /run/bt-start/log || stop "not up after loading"
+say "Bluetooth is up"
