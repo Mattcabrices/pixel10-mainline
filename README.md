@@ -103,7 +103,7 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 | `power/charge_limit.c` | Stops charging at a chosen battery level |
 | `usb/replug/` | Makes USB come back after the cable has been unplugged |
 | `power/rt6160/` | Two small fixes for a supply that stayed on after an error, with tests |
-| `tools/startup/` | What the phone runs at start: charge limit, vibration, Wi-Fi, USB cable driver, Bluetooth |
+| `tools/startup/` | What the phone runs at start: charge limit, vibration, Wi-Fi, USB cable driver, Bluetooth, and the touch interface if it is installed on the phone (not in this repository yet) |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
 | `logs/` | Output of the GPU compute runs and the speed and heat tests |
 

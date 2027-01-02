@@ -10,14 +10,8 @@ say() { echo "bt-start: $*" > /dev/kmsg; }
 stop() { say "$*, STOP"; exit 1; }
 st() { tr -d '\0' < "$T/$1/status" 2>/dev/null; }
 if [ "$1" = auto ]; then
-	r=$(sed -n 's/^androidboot.bootreason = "\(.*\)"$/\1/p' /proc/bootconfig)
-	case "$r" in ""|*panic*|*watchdog*) stop "skipped, last restart was: ${r:-unknown}";; esac
-	mkdir -p /run/ps; mount -t pstore pstore /run/ps || stop "skipped, cannot read the last log"
-	c=ok; ls /run/ps | grep -q '^dmesg-' && c=crash
-	# No saved log at all is normal after the phone was fully off.
-	f=/run/ps/console-ramoops-0; [ -e $f ] && { tail -n 15 $f | grep -qE 'reboot: (Restarting system|Power down)' || c=unclean; }
-	umount /run/ps
-	[ $c = ok ] || stop "skipped, last session ended: $c"
+	why=$(last-session) || why="last-session failed"
+	[ -z "$why" ] || stop "skipped, $why"
 fi
 mkdir /run/bt-start 2>/dev/null || { echo "already run in this start"; exit 1; }
 tr '\0' '\n' < $T/compatible | grep -qx google,lga-mustang || stop "not this phone"

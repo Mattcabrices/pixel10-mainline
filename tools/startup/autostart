@@ -1,9 +1,12 @@
 #!/bin/sh
 # Runs once at start. Charge limit first, then vibration and Wi-Fi side by side.
-# No camera, GPU or TPU is switched on here. Storage is only read, then disconnected.
+# No camera, GPU or TPU is switched on here. Only ui-start keeps the storage connected.
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 /usr/local/bin/charge-start
+# The touch interface, if it is installed. Fully detached, so the "wait" below does not wait for it.
+# It connects the Linux storage, and only starts by itself after a clean restart.
+[ -x /usr/local/bin/ui-start ] && ( setsid /usr/local/bin/ui-start auto </dev/null >/dev/null 2>&1 & )
 /usr/local/bin/vib-start &
 /usr/local/bin/net-start &
 wait

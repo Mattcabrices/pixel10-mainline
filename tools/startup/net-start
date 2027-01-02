@@ -3,6 +3,8 @@
 say() { echo "net-start: $*" > /dev/kmsg; }
 umask 077
 mkdir /run/net-start 2>/dev/null || { say "already run"; exit 1; }
+# ui-start waits for this file: both use the same storage, and only one can have it connected.
+trap ": > /run/net-start/storage-free" EXIT
 i=0; D=
 while [ $i -lt 30 ]; do
     for s in /sys/class/block/sd*; do
@@ -17,6 +19,7 @@ mkdir -p /run/net-start/m /run/wifi
 # noload: do not replay the journal, so nothing is written
 mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/$D /run/net-start/m || { say "storage not readable, STOP"; exit 1; }
 [ -s /run/net-start/m/private/wpa.conf ] && cp /run/net-start/m/private/wpa.conf /run/wifi/wpa.conf
-umount /run/net-start/m || { say "storage still connected (read-only)"; exit 1; }
+umount /run/net-start/m || { say "storage still connected (read-only)"; trap - EXIT; exit 1; }
+: > /run/net-start/storage-free
 [ -s /run/wifi/wpa.conf ] || { say "no saved network"; exit 1; }
 if /usr/local/bin/wifi-join saved > /run/wifi/join.log 2>&1; then say "$(tail -n 1 /run/wifi/join.log)"; else say "could not join"; fi

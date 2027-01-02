@@ -1,0 +1,25 @@
+#!/bin/sh
+# Prints why the last session should not be trusted, or nothing if it ended cleanly.
+# The kernel's own saved log decides. The bootloader's reason does not: it says "kernel_panic, early" after every
+# direct restart, because this kernel does not tell it otherwise. Only without a log does that reason count.
+# After a restart the bootloader adds its own lines to the log, so look from the last kernel start, not at the end.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+[ -r /proc/bootconfig ] || { echo "no bootloader information"; exit; }
+grep -q '^androidboot.mode = "charger"' /proc/bootconfig && { echo "the phone was started by the charger"; exit; }
+r=$(sed -n 's/^androidboot.bootreason = "\([^"]*\)".*/\1/p' /proc/bootconfig)
+[ -n "$r" ] || { echo "last restart reason unknown"; exit; }
+d=$(mktemp -d /run/last-session.XXXXXX) || { echo "no work folder"; exit; }
+mount -t pstore pstore "$d" || { rmdir "$d"; echo "cannot read the last log"; exit; }
+f=$d/console-ramoops-0
+if ls "$d" | grep -q '^dmesg-'; then echo "the last session crashed"
+elif [ -s "$f" ]; then
+	awk '/\] Linux version /{ end=0; bad=0 }
+	/Kernel panic - not syncing|Internal error: Oops|Unable to handle kernel/{ bad=1 }
+	/\] reboot: (Restarting system|Power down)/{ end=1 }
+	END { if (bad) print "the last session crashed"; else if (!end) print "the last session did not end cleanly" }' "$f"
+else
+	# No saved log at all is normal after the phone was fully off.
+	case "$r" in *panic*|*watchdog*) echo "last restart was: $r" ;; esac
+fi
+umount "$d"; rmdir "$d"

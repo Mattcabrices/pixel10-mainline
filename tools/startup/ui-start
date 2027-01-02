@@ -1,0 +1,63 @@
+#!/bin/sh
+# Starts the touch interface from the phone's storage and looks after it until the phone restarts.
+# usage: ui-start auto | start | stop
+# "auto" (at power-on) only goes ahead by itself if the last session ended cleanly, so a crash cannot repeat at every
+# start. After a crash, a failed start or a skip it waits: the volume up button is a person's OK to try again.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+P=/data/private B=/data/private/os-bin R=/run/storage-os L=/run/ui-start
+tell() { echo "ui-start: $*" > /dev/kmsg; printf '\n  %s\n' "$*" > /dev/tty1 2>/dev/null; }
+mounted() { grep -q ' /data ' /proc/mounts; }
+# Stops the interface and disconnects the storage. 1 if the storage is still connected.
+finish() {
+	[ -s $R/pid ] && $B/launch.sh stop
+	i=0; while mounted; do data-disk umount && break; i=$((i+1)); [ $i -lt 3 ] || return 1; sleep 1; done
+	return 0
+}
+leave() {	# restart or poweroff
+	finish || { tell "storage is still busy, making it read-only"; sync; echo u > /proc/sysrq-trigger; sleep 2; }
+	tell "$1"; sync; sleep 1
+	case "$1" in restart) reboot -f ;; poweroff) poweroff -f ;; esac
+}
+run() {	# 0: ended on request. 1: failed or ended by itself, reason in $why
+	# At power-on the Wi-Fi start reads the saved network from the same storage. Let it finish first.
+	i=0; while [ ! -e /run/net-start/storage-free ]; do
+		[ $i -lt 45 ] || { why="the Wi-Fi start is still using the storage"; return 1; }
+		sleep 1; i=$((i+1))
+	done
+	why=; mounted || data-disk automount || { why="the storage did not connect"; return 1; }
+	[ -x $B/launch.sh ] || { why="no interface installed"; finish; return 1; }
+	[ -z "$1" ] || $B/osctl clear || :
+	$B/launch.sh start ui || { why="the interface did not start"; finish; return 1; }
+	echo "ui-start: interface is up" > /dev/kmsg
+	w=$(cat $R/pid)
+	while kill -0 "$w" 2>/dev/null; do
+		[ -e $L/stop ] && { rm -f $L/stop; why="the storage is still busy"; finish; return; }
+		[ -s $R/request ] && read -r q < $R/request && { rm -f $R/request; case "$q" in restart|poweroff) leave "$q" ;; esac; }
+		sleep 1
+	done
+	why="the interface ended by itself"; finish; return 1
+}
+case "$1" in
+stop)	[ -s $L/pid ] && kill -0 "$(cat $L/pid)" 2>/dev/null || { echo "not running"; exit 1; }
+	: > $L/stop; i=0; while [ -e $L/stop ] || [ -s $R/pid ] || mounted; do sleep 1; i=$((i+1)); [ $i -lt 60 ] || { echo "did not stop"; exit 1; }; done; echo "stopped, storage disconnected"; exit ;;
+auto|start) ;;
+*)	echo "usage: ui-start auto | start | stop"; exit 2 ;;
+esac
+mkdir -p $L; [ -s $L/pid ] && kill -0 "$(cat $L/pid)" 2>/dev/null && { echo "already running"; exit 1; }
+echo $$ > $L/pid; rm -f $L/stop; exec >> $L/log 2>&1
+why=; ok=
+if [ "$1" = auto ]; then
+	why=$(last-session) || why="last-session failed"
+	if [ -z "$why" ]; then
+		tell "Starting the interface. Press volume down now to skip it."
+		keywait down 3 && why="skipped with volume down"
+	fi
+fi
+while :; do
+	if [ -z "$why" ]; then run $ok && { rm -f $L/pid; exit 0; }; fi
+	tell "Interface not running: $why. Press volume up to start it."
+	# Stays here until a person presses the button, or "ui-start stop".
+	while ! keywait up 5; do [ -e $L/stop ] && { rm -f $L/stop $L/pid; exit 0; }; done
+	why=; ok=yes; tell "Starting the interface"
+done
