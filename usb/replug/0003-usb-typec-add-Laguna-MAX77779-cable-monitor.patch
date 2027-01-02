@@ -1,0 +1,348 @@
+From 028d4dfbc0f4e895027d6e5c0a79dd341583cac7 Mon Sep 17 00:00:00 2001
+From: local draft <draft@localhost>
+Date: Fri, 1 Jan 2027 20:39:21 -0500
+Subject: [PATCH 3/4] usb: typec: add Laguna MAX77779 cable monitor
+
+USB works from boot on the Pixel 10 Pro XL, but does not come back
+after the cable is unplugged and plugged in again. Two things are
+missing: nothing tells the PHY about the cable, and the USB data switch
+in the MAX77779 is found off after the replug.
+
+Poll CC and VBUS. After two matching samples, turn the data switch on
+and report the orientation to the PHY on attach, and do the reverse on
+detach. Nothing else in the chip is written: CC, charging and power
+roles stay with the firmware.
+
+A failed read keeps the last state. Unplugging for less than about
+200 ms can be missed.
+
+AI tools were used.
+---
+ drivers/usb/typec/tcpm/Kconfig           |  12 +
+ drivers/usb/typec/tcpm/Makefile          |   1 +
+ drivers/usb/typec/tcpm/tcpci_maxim_lga.c | 280 +++++++++++++++++++++++
+ 3 files changed, 293 insertions(+)
+ create mode 100644 drivers/usb/typec/tcpm/tcpci_maxim_lga.c
+
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+index 5a35cd4..b83f515 100644
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -63,6 +63,18 @@ config TYPEC_TCPCI_MAXIM_SPMI
+ 
+ endif # TYPEC_TCPCI
+ 
++config TYPEC_TCPCI_MAXIM_LGA
++	tristate "MAX77779 Type-C status monitor for Google Laguna"
++	depends on SPMI && OF
++	default m if ARCH_EXYNOS
++	select REGMAP_SPMI
++	help
++	  Poll the MAX77779 over SPMI for USB2 sink attachment and
++	  orientation. The controller must already be configured by firmware.
++	  This driver writes only the USB data switch and does not
++	  negotiate USB PD.
++	  Select M to build the tcpci_maxim_lga module.
++
+ config TYPEC_FUSB302
+ 	tristate "Fairchild FUSB302 Type-C chip driver"
+ 	depends on I2C
+diff --git a/drivers/usb/typec/tcpm/Makefile b/drivers/usb/typec/tcpm/Makefile
+index d0cbc1d..1801448 100644
+--- a/drivers/usb/typec/tcpm/Makefile
++++ b/drivers/usb/typec/tcpm/Makefile
+@@ -10,4 +10,5 @@ obj-$(CONFIG_TYPEC_TCPCI_MT6370)	+= tcpci_mt6370.o
+ obj-$(CONFIG_TYPEC_TCPCI_MAXIM)		+= tcpci_maxim.o
+ tcpci_maxim-y				+= tcpci_maxim_core.o maxim_contaminant.o
+ obj-$(CONFIG_TYPEC_TCPCI_MAXIM_SPMI)	+= tcpci_maxim_spmi.o
++obj-$(CONFIG_TYPEC_TCPCI_MAXIM_LGA)	+= tcpci_maxim_lga.o
+ obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom/
+diff --git a/drivers/usb/typec/tcpm/tcpci_maxim_lga.c b/drivers/usb/typec/tcpm/tcpci_maxim_lga.c
+new file mode 100644
+index 0000000..421d311
+--- /dev/null
++++ b/drivers/usb/typec/tcpm/tcpci_maxim_lga.c
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MAX77779 Type-C monitor for Google Laguna.
++ *
++ * Polls for USB2 sink attachment and orientation. The only register written is
++ * the USB data switch. Firmware leaves it on at boot, but it can be off after
++ * the cable has been unplugged and plugged in again.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/cleanup.h>
++#include <linux/device.h>
++#include <linux/irqreturn.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/regmap.h>
++#include <linux/spmi.h>
++#include <linux/usb/tcpci.h>
++#include <linux/usb/typec.h>
++#include <linux/workqueue.h>
++
++#include "tcpci_maxim.h"
++
++#define LGA_POLL_MS	100
++
++struct lga_tcpc {
++	struct device *dev;
++	struct regmap *regmap;
++	struct typec_port *port;
++	struct delayed_work poll;
++	enum typec_orientation previous;
++	bool initialized;
++	bool sample_valid;
++};
++
++static bool lga_tcpc_writeable_reg(struct device *dev, unsigned int reg)
++{
++	return reg == TCPC_VENDOR_USBSW_CTRL;
++}
++
++static bool lga_tcpc_readable_reg(struct device *dev, unsigned int reg)
++{
++	switch (reg) {
++	case TCPC_ROLE_CTRL:
++	case TCPC_CC_STATUS:
++	case TCPC_POWER_STATUS:
++	case TCPC_VENDOR_USBSW_CTRL:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static const struct regmap_config lga_tcpc_regmap = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.max_register = TCPC_VENDOR_USBSW_CTRL,
++	.writeable_reg = lga_tcpc_writeable_reg,
++	.readable_reg = lga_tcpc_readable_reg,
++};
++
++static int lga_tcpc_sample(struct lga_tcpc *tcpc, enum typec_orientation *orientation)
++{
++	unsigned int role, cc, power;
++	int ret;
++
++	ret = regmap_read(tcpc->regmap, TCPC_ROLE_CTRL, &role);
++	if (ret)
++		return ret;
++	ret = regmap_read(tcpc->regmap, TCPC_CC_STATUS, &cc);
++	if (ret)
++		return ret;
++	ret = regmap_read(tcpc->regmap, TCPC_POWER_STATUS, &power);
++	if (ret)
++		return ret;
++
++	dev_dbg(tcpc->dev, "role=%#x cc=%#x power=%#x\n", role, cc, power);
++	*orientation = TYPEC_ORIENTATION_NONE;
++	if (!(power & TCPC_POWER_STATUS_VBUS_PRES) ||
++	    power & (TCPC_POWER_STATUS_UNINIT | TCPC_POWER_STATUS_DBG_ACC_CON |
++		     TCPC_POWER_STATUS_SOURCING_VBUS) ||
++	    cc & TCPC_CC_STATUS_TOGGLING)
++		return 0;
++
++	/* As in tcpci_get_cc(), a local Rd means a nonzero CC reports Rp. */
++	if (FIELD_GET(TCPC_CC_STATUS_CC1, cc) && !FIELD_GET(TCPC_CC_STATUS_CC2, cc) &&
++	    (cc & TCPC_CC_STATUS_TERM || tcpc_presenting_rd(role, CC1)))
++		*orientation = TYPEC_ORIENTATION_NORMAL;
++	else if (FIELD_GET(TCPC_CC_STATUS_CC2, cc) && !FIELD_GET(TCPC_CC_STATUS_CC1, cc) &&
++		 (cc & TCPC_CC_STATUS_TERM || tcpc_presenting_rd(role, CC2)))
++		*orientation = TYPEC_ORIENTATION_REVERSE;
++
++	return 0;
++}
++
++static int lga_tcpc_set_data_switch(struct lga_tcpc *tcpc, bool on)
++{
++	unsigned int want = on ? TCPC_VENDOR_USBSW_CTRL_ENABLE_USB_DATA :
++				 TCPC_VENDOR_USBSW_CTRL_DISABLE_USB_DATA;
++	unsigned int old, val;
++	int ret;
++
++	ret = regmap_read(tcpc->regmap, TCPC_VENDOR_USBSW_CTRL, &old);
++	if (ret)
++		return ret;
++	ret = regmap_write(tcpc->regmap, TCPC_VENDOR_USBSW_CTRL, want);
++	if (ret)
++		return ret;
++	ret = regmap_read(tcpc->regmap, TCPC_VENDOR_USBSW_CTRL, &val);
++	if (ret)
++		return ret;
++	dev_info(tcpc->dev, "USB data switch %s: was %#x, now %#x\n",
++		 on ? "on" : "off", old, val);
++	return val == want ? 0 : -EIO;
++}
++
++static int lga_tcpc_update(struct lga_tcpc *tcpc, enum typec_orientation orientation)
++{
++	int ret;
++
++	if (tcpc->initialized && typec_get_orientation(tcpc->port) == orientation)
++		return 0;
++
++	tcpc->initialized = false;
++	/* Connect the data lines before the session starts. */
++	if (orientation != TYPEC_ORIENTATION_NONE) {
++		ret = lga_tcpc_set_data_switch(tcpc, true);
++		if (ret)
++			return ret;
++	}
++	ret = typec_set_orientation(tcpc->port, orientation);
++	if (ret)
++		return ret;
++	/* Disconnect them only after it has ended. */
++	if (orientation == TYPEC_ORIENTATION_NONE) {
++		ret = lga_tcpc_set_data_switch(tcpc, false);
++		if (ret)
++			return ret;
++	}
++
++	tcpc->initialized = true;
++	return 0;
++}
++
++static void lga_tcpc_poll(struct work_struct *work)
++{
++	struct lga_tcpc *tcpc = container_of(to_delayed_work(work), struct lga_tcpc, poll);
++	enum typec_orientation orientation;
++	int ret;
++
++	ret = lga_tcpc_sample(tcpc, &orientation);
++	if (ret) {
++		/* A failed read is not evidence of a cable transition. */
++		tcpc->previous = TYPEC_ORIENTATION_NONE;
++		dev_warn_ratelimited(tcpc->dev, "TCPC read failed: %d\n", ret);
++		tcpc->sample_valid = false;
++	} else {
++		/* Require two consecutive matching samples for either edge. */
++		if (tcpc->sample_valid && orientation == tcpc->previous) {
++			ret = lga_tcpc_update(tcpc, orientation);
++			if (ret)
++				dev_warn_ratelimited(tcpc->dev, "Type-C update failed: %d\n", ret);
++		}
++		tcpc->previous = orientation;
++		tcpc->sample_valid = true;
++	}
++	queue_delayed_work(system_freezable_wq, &tcpc->poll, msecs_to_jiffies(LGA_POLL_MS));
++}
++
++static int lga_tcpc_link_phy(struct device *dev, struct device_node *connector)
++{
++	struct device_node *phy __free(device_node) = of_graph_get_remote_node(connector, 0, 0);
++	struct device *supplier __free(put_device) = NULL;
++	struct device_link *link;
++
++	if (!of_device_is_compatible(phy, "google,lga-usb-phy") ||
++	    !of_property_read_bool(phy, "orientation-switch"))
++		return -EINVAL;
++	supplier = bus_find_device_by_fwnode(&platform_bus_type, of_fwnode_handle(phy));
++	if (!supplier)
++		return -EPROBE_DEFER;
++
++	/* Stop callbacks before the PHY driver releases the switch. */
++	link = device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!link)
++		return -EPROBE_DEFER;
++	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
++		return -EPROBE_DEFER;
++	return 0;
++}
++
++static int lga_tcpc_probe(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct device_node *connector __free(device_node) =
++		of_get_child_by_name(dev->of_node, "connector");
++	struct typec_capability cap = {
++		.revision = USB_TYPEC_REV_1_0,
++		.orientation_aware = true,
++		.usb_capability = USB_CAPABILITY_USB2,
++		.no_mode_control = true,
++	};
++	struct lga_tcpc *tcpc;
++	unsigned int role;
++	int ret;
++
++	if (!of_machine_is_compatible("google,lga") ||
++	    !of_device_is_compatible(connector, "usb-c-connector") ||
++	    !of_property_read_bool(connector, "pd-disable"))
++		return -EINVAL;
++	ret = typec_get_fw_cap(&cap, of_fwnode_handle(connector));
++	if (ret || cap.type != TYPEC_PORT_SNK || cap.data != TYPEC_PORT_UFP)
++		return -EINVAL;
++
++	ret = lga_tcpc_link_phy(dev, connector);
++	if (ret)
++		return dev_err_probe(dev, ret, "USB PHY orientation switch unavailable\n");
++
++	tcpc = devm_kzalloc(dev, sizeof(*tcpc), GFP_KERNEL);
++	if (!tcpc)
++		return -ENOMEM;
++	tcpc->dev = dev;
++	tcpc->regmap = devm_regmap_init_spmi_ext(sdev, &lga_tcpc_regmap);
++	if (IS_ERR(tcpc->regmap))
++		return PTR_ERR(tcpc->regmap);
++	ret = regmap_read(tcpc->regmap, TCPC_ROLE_CTRL, &role);
++	if (ret)
++		return dev_err_probe(dev, ret, "TCPC inaccessible\n");
++
++	tcpc->port = typec_register_port(dev, &cap);
++	if (IS_ERR(tcpc->port))
++		return dev_err_probe(dev, PTR_ERR(tcpc->port), "Type-C port unavailable\n");
++
++	dev_set_drvdata(dev, tcpc);
++	INIT_DELAYED_WORK(&tcpc->poll, lga_tcpc_poll);
++	queue_delayed_work(system_freezable_wq, &tcpc->poll, 0);
++	return 0;
++}
++
++static void lga_tcpc_remove(struct spmi_device *sdev)
++{
++	struct lga_tcpc *tcpc = dev_get_drvdata(&sdev->dev);
++
++	cancel_delayed_work_sync(&tcpc->poll);
++	typec_unregister_port(tcpc->port);
++}
++
++static int lga_tcpc_resume(struct device *dev)
++{
++	struct lga_tcpc *tcpc = dev_get_drvdata(dev);
++
++	mod_delayed_work(system_freezable_wq, &tcpc->poll, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(lga_tcpc_pm_ops, NULL, lga_tcpc_resume);
++
++static const struct of_device_id lga_tcpc_match[] = {
++	{ .compatible = "google,lga-max77779-tcpc-spmi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, lga_tcpc_match);
++
++static struct spmi_driver lga_tcpc_driver = {
++	.driver = {
++		.name = "tcpci_maxim_lga",
++		.of_match_table = lga_tcpc_match,
++		.pm = pm_sleep_ptr(&lga_tcpc_pm_ops),
++	},
++	.probe = lga_tcpc_probe,
++	.remove = lga_tcpc_remove,
++};
++module_spmi_driver(lga_tcpc_driver);
++
++MODULE_DESCRIPTION("Google Laguna MAX77779 Type-C monitor");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

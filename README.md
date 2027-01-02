@@ -18,7 +18,7 @@ Vulkan driver is [FreePVR](https://github.com/freesilicon/mesa). See
 [CREDITS.md](CREDITS.md) for who did what, including how much of this was
 written by AI.
 
-## Results so far (2026-12-30, one phone, Linux 7.3-rc6 based)
+## Results so far (2027-01-01, one phone, Linux 7.3-rc6 based)
 
 | Part | State |
 |---|---|
@@ -28,12 +28,17 @@ written by AI.
 | GPU temperature sensor | Works while the GPU driver is running |
 | GPU compute through Vulkan | **81,367 small jobs, every answer checked, 0 wrong**, 35 °C peak |
 | Local AI on the CPU | Qwen4 35B (2-bit) as a coding assistant with file, command and web tools: about 5 tokens/s writing when hot, with no heat pauses. Qwen3.5-4B Q4_0: about 57 tokens/s reading, 10 writing |
-| Storage, Wi-Fi with SSH | Work. Wi-Fi needs a small heartbeat to stay reachable |
+| Storage, Wi-Fi with SSH | Work. Wi-Fi now joins by itself about 15 seconds after start. It needs a small heartbeat to stay reachable |
+| Vibration | The driver loads at start and accepts buzz commands. Not yet confirmed by feel. See `haptics/` |
+| NFC | The controller switches on and off. Reading a tag is not tested |
 | Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
 | Bluetooth | **Works in a test:** BCM4390B1 over its direct serial port, firmware loaded, classic and low energy scans find devices, survives a full power cycle. Switched on by hand. Pairing and sound not tested. See `bluetooth/` |
 | GPU AI | Correct answers, but slower than the CPU |
 | GPU drawing, heavy load, heat | **Not tested** |
 | TPU | **Runs a small model in tests:** Qwen2.5 1.5B, 8-bit, 201.5 tokens/s reading and 8.4 writing at 50 °C. The driver port is in `tpu/`. Read its safety rules first |
+| TPU, new driver | A smaller driver in the kernel's own style: 40 million answers in 30 seconds, 0 wrong, and it survives programs killed mid-job. See `tpu/accel/` |
+| Cameras | **Not working, not powered.** A draft sensor driver passes tests with pretend hardware only. See `camera/` |
+| USB | Works from start, and comes back after unplugging: 3 of 3 tries, one with the plug flipped. See `usb/replug/` |
 
 ### Talking to the AI on the phone
 
@@ -60,8 +65,8 @@ Each round works out `x * 3 + 7` for 1,024 numbers, then checks every answer and
 64 guard values. The jobs are tiny, so these times mostly show overhead. They
 are not a GPU benchmark.
 
-**Open question:** free memory dropped by about 20 MB during `open`. It may be a
-small leak and is not explained yet.
+Free memory dropped by about 20 MB during `open`. **That was not a leak:** the kernel keeps some freed pages in
+per-core lists, and the first test did not count them. Counting them, memory was within 40 kB after 1,800 opens.
 
 ## This phone also has to be an Android phone
 
@@ -69,7 +74,7 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 
 - **Battery: Linux stops charging at 60%.** Without this, the charger as the bootloader leaves it keeps the battery near 88%
   at a high voltage for as long as the cable is in, which ages it. `power/charge_limit.c` is a stopgap until the full
-  charger driver can be used. It does not drain the battery, must be loaded after each start for now, and is meant
+  charger driver can be used. It does not drain the battery, is loaded at each start, and is meant
   to put normal charging back at restart. Tested: charging current goes from about 200 mA to 0, and USB power stays on.
 - **Android stays untouched on slot A.** Linux uses only slot B and the data partition.
 - **The two cannot share data.** Linux has formatted the data partition, so going back to Android means erasing it,
@@ -92,7 +97,13 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 | `bluetooth/` | Test module and scan tool for the Bluetooth bring-up, with results so far |
 | `tpu/` | Port of Google's TPU driver, with the device tree nodes, test modules and safety rules |
 | `screenshots/` | Two photos of the phone. The others are pictures made from the logs |
-| `power/` | Stops charging at a chosen battery level |
+| `tpu/accel/` | The new TPU driver, with its tests |
+| `haptics/` | The vibration fix for this phone's chip revision |
+| `camera/` | Draft camera sensor driver and its tests. Nothing here switches a camera on |
+| `power/charge_limit.c` | Stops charging at a chosen battery level |
+| `usb/replug/` | Makes USB come back after the cable has been unplugged |
+| `power/rt6160/` | Two small fixes for a supply that stayed on after an error, with tests |
+| `tools/startup/` | What the phone runs at start: charge limit, vibration, Wi-Fi, USB cable driver |
 | `tools/` | Connecting to the phone, Wi-Fi sign-in, storage, and running a big model without overheating |
 | `logs/` | Output of the GPU compute runs and the speed and heat tests |
 

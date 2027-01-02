@@ -1,0 +1,96 @@
+From f7d444b2707db06fce1c182f8e137bc8212fc425 Mon Sep 17 00:00:00 2001
+From: local draft <draft@localhost>
+Date: Fri, 1 Jan 2027 20:39:21 -0500
+Subject: [PATCH 1/4] dt-bindings: usb: describe Laguna cable monitoring
+
+Allow a connector graph for the firmware-configured MAX77779 monitor
+and add the missing graph port to the Google PHY binding.
+
+AI tools were used.
+---
+ .../bindings/phy/google,lga-usb-phy.yaml      |  4 +++
+ .../usb/maxim,max77779-tcpc-spmi.yaml         | 35 ++++++++++++++++---
+ 2 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/google,lga-usb-phy.yaml b/Documentation/devicetree/bindings/phy/google,lga-usb-phy.yaml
+index 427e2e3..5a509b0 100644
+--- a/Documentation/devicetree/bindings/phy/google,lga-usb-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/google,lga-usb-phy.yaml
+@@ -77,6 +77,10 @@ properties:
+     description:
+       Indicates the PHY as a handler of USB Type-C orientation changes
+ 
++  port:
++    $ref: /schemas/graph.yaml#/properties/port
++    description: Connection to the USB Type-C connector.
++
+   google,usb-cfg-csr:
+     description:
+       A phandle to a syscon node used to access the USB configuration
+diff --git a/Documentation/devicetree/bindings/usb/maxim,max77779-tcpc-spmi.yaml b/Documentation/devicetree/bindings/usb/maxim,max77779-tcpc-spmi.yaml
+index dcab21a..5a04115 100644
+--- a/Documentation/devicetree/bindings/usb/maxim,max77779-tcpc-spmi.yaml
++++ b/Documentation/devicetree/bindings/usb/maxim,max77779-tcpc-spmi.yaml
+@@ -15,10 +15,15 @@ description: |
+   port attachment via TCPCI/TCPM without USB Power Delivery. On
+   platforms without wired Type-C port alerts or role switch bindings, it
+   still provides serialized CC/USB isolation ownership for thermal cutoff.
++  On Google Laguna the firmware-configured controller is polled for
++  sink attachment and the connector port links to the PHY orientation switch.
++  Only its USB data switch is written, on attach and detach.
+ 
+ properties:
+   compatible:
+-    const: maxim,max77779-tcpc-spmi
++    enum:
++      - maxim,max77779-tcpc-spmi
++      - google,lga-max77779-tcpc-spmi
+ 
+   reg:
+     maxItems: 1
+@@ -43,7 +48,6 @@ properties:
+       typec-power-opmode:
+         const: default
+       self-powered: false
+-      port: false
+       ports: false
+     required:
+       - compatible
+@@ -56,10 +60,31 @@ required:
+   - compatible
+   - reg
+ 
++allOf:
++  - if:
++      properties:
++        compatible:
++          const: google,lga-max77779-tcpc-spmi
++    then:
++      properties:
++        interrupts: false
++        maxim,usb2-role-switch: false
++        connector:
++          required:
++            - port
++      required:
++        - connector
++    else:
++      properties:
++        connector:
++          properties:
++            port: false
++      dependentRequired:
++        connector:
++          - interrupts
++          - maxim,usb2-role-switch
++
+ dependentRequired:
+-  connector:
+-    - interrupts
+-    - maxim,usb2-role-switch
+   interrupts:
+     - connector
+     - maxim,usb2-role-switch
+-- 
+2.98.0
+

@@ -1,0 +1,18 @@
+/dts-v1/;
+/plugin/;
+&pinctrl_cpm {
+	haptics_alert: haptics-alert {
+		pins = "XCPM_SRC_OPT2";
+		function = "cpm_int";
+		bias-pull-up;
+		input-enable;
+		output-disable;
+	};
+};
+&haptics {
+	compatible = "cirrus,cs40l27b";
+	interrupt-parent = <&pinctrl_cpm>;
+	interrupts = <42 8>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&haptics_alert>;
+};

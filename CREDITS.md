@@ -34,6 +34,12 @@ or missing, please open an issue and it will be fixed.
 - **David Smith** ([davidsilvasmith](https://github.com/davidsilvasmith)): the BCM4390 Wi-Fi scan fixes our test kernel uses.
 - **Imagination Technologies** and the **Mesa** project: the upstream PowerVR kernel and Vulkan
   drivers. **The Linux kernel developers**: everything underneath.
+- **Vibration**: the `cs40l26-vibra` driver we patch is by W4HO-ham. The addresses for chip revision B2 come from the CS40L26 driver by
+  **Cirrus Logic** in Google's released kernel sources.
+- **USB replug**: `usb/replug/` builds on the Google USB PHY driver and on the MAX77779 cable-chip drivers in this kernel, where the data
+  switch and its values come from.
+- **Cameras**: `camera/imx858/imx858.c` follows the structure of W4HO-ham's `imx386` driver and the file format of omamobile's
+  `extract-camera-data` tool.
 - **Google**: the TPU driver (`buenos`), its fence driver (IIF) and the GSA code that `tpu/` ports, and the released Pixel
   kernel sources and device trees used as a reference.
 - **[GrapheneOS](https://github.com/GrapheneOS/kernel_pixel)**: the public copy of those sources that the TPU port is built from.
@@ -65,6 +71,10 @@ who made the decisions, approved each phone test and handled the phone.
 - **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
 - **TPU driver**: ported to this kernel and reviewed with AI. **Codex** added the GSA calls and most of the later fixes.
   Claude wrote the device tree nodes and test modules, fixed a deadlock, built it all and ran the phone tests.
+- **New TPU driver** (`tpu/accel/`): written by **Gemini**, **Grok** and **Codex**. Claude fixed how it handles interrupted programs and tested that version on the phone.
+- **Camera**: **Gemini** wrote the sensor driver and its tests; Claude repaired both, built them and ran them. **Codex** studied how the cameras are powered.
+- **USB replug** (`usb/replug/`): **Codex** wrote the patches. Claude found why they were not enough, added the data switch and the start-up fix, and tested them on the phone.
+- **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first.
 - Other AI tools: research, drafts and reviews.
 
 AI-written code can be wrong in ways that testing misses. The patches carry no `Signed-off-by`
@@ -72,7 +82,8 @@ because they have not been through the human review that line stands for.
 
 ## Licenses
 
-- Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change.
+- Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change. That includes `camera/imx858/`, `power/rt6160/`,
+  `usb/replug/` and `tpu/accel/`. The binding file and `tpu/accel/include/` name their own license at the top.
 - `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/`, `tools/`, `bluetooth/bt-test.c`,
   `tpu/driver/build.sh`, `tpu/tests/tpu_stress.cpp` and the documents: MIT.
 

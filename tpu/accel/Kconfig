@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_ACCEL_TENSOR_TPU
+	tristate "Google Tensor G5 TPU"
+	depends on DRM_ACCEL && ARM64 && OF && ARM_SMMU
+	depends on GOOGLE_GSA=y && GOOGLE_GSA_TRUSTY
+	select DRM_GEM_SHMEM_HELPER
+	select GENERIC_ALLOCATOR
+	help
+	  Experimental support for the Tensor G5 accelerator.
+	  Provides firmware bring-up, shared mappings, telemetry buffers,
+	  KCI handshake, VII queue setup, and GEM buffers. Experimental
+	  submission requires a running TPU and an active client. Optional
+	  firmware load and start module parameters require a signed image
+	  and a translating SMMU in the same power domain as the TPU.
+	  Choose M to build the tensor-tpu module.
+
+	  Keep GSA built in so a module reload cannot clear a timeout.
+	  Binding can power the shared domain before probe. With start off,
+	  the driver maps resources but does not access TPU registers, load
+	  firmware or start the TPU.
+
+config DRM_ACCEL_TENSOR_TPU_KUNIT_TEST
+	tristate "KUnit tests for the Tensor G5 TPU" if !KUNIT_ALL_TESTS
+	depends on DRM_ACCEL_TENSOR_TPU && KUNIT && PM
+	default KUNIT_ALL_TESTS
+	help
+	  KUnit tests for the Tensor G5 TPU driver with a fake GSA and fake
+	  carveout memory. They never touch the TPU. Say M to build them as
+	  the tensor_tpu_test module.
+
+	  If unsure, say N.

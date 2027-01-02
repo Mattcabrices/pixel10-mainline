@@ -71,6 +71,7 @@
 !/tpu/README.md
 !/tpu/driver/
 !/tpu/kernel/
+!/tpu/accel/
 !/tpu/smmu-test/
 /tpu/smmu-test/*
 !/tpu/smmu-test/tpu-smmu.c
@@ -86,6 +87,22 @@
 !/power/
 /power/*
 !/power/charge_limit.c
+!/power/rt6160/
+
+!/usb/
+/usb/*
+!/usb/replug/
+
+!/haptics/
+/haptics/*
+!/haptics/README.md
+!/haptics/*.patch
+!/haptics/mustang-haptics.dtso
+
+!/camera/
+/camera/*
+!/camera/README.md
+!/camera/imx858/
 
 !/screenshots/
 /screenshots/*
@@ -108,6 +125,7 @@
 !/tools/wifi-join.sh
 !/tools/wifi-heartbeat.sh
 !/tools/mem-speed.sh
+!/tools/startup/
 !/tools/userdata/
 /tools/userdata/*
 !/tools/userdata/*.sh

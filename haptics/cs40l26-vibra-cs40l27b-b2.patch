@@ -1,0 +1,109 @@
+--- a/drivers/input/misc/cs40l26-vibra.c	2027-01-01 13:33:37.345935594 -0500
++++ b/drivers/input/misc/cs40l26-vibra.c	2027-01-01 13:33:37.347862842 -0500
+@@ -64,10 +64,13 @@
+ #define CS40L26_CCM_CORE_KILL		0x00000080
+ #define CS40L26_CCM_CORE_RESET		0x00000281
+ 
+-/* ROM firmware locations, revisions A1, B0 and B1 */
+-#define CS40L26_ROM_PM_CUR_STATE	0x2800370
+-#define CS40L26_ROM_HALO_STATE		0x2800fa8
+-#define CS40L26_ROM_EVENT_MAP		0x2806fc4
++/* ROM firmware locations: A1, B0 and B1 share one layout, B2 has another */
++#define CS40L26_A1_ROM_PM_CUR_STATE	0x2800370
++#define CS40L26_A1_ROM_HALO_STATE	0x2800fa8
++#define CS40L26_A1_ROM_EVENT_MAP	0x2806fc4
++#define CS40L26_B2_ROM_PM_CUR_STATE	0x2801f98
++#define CS40L26_B2_ROM_HALO_STATE	0x2806af8
++#define CS40L26_B2_ROM_EVENT_MAP	0x2806fb0
+ 
+ /* IDs */
+ #define CS40L26_DEVID_MASK		GENMASK(23, 0)
+@@ -77,6 +80,7 @@
+ #define CS40L26_REVID_A1		0xa1
+ #define CS40L26_REVID_B0		0xb0
+ #define CS40L26_REVID_B1		0xb1
++#define CS40L26_REVID_B2		0xb2
+ 
+ /* Bits and values */
+ #define CS40L26_GLOBAL_EN		BIT(0)
+@@ -153,6 +157,26 @@
+ 	CS40L26_NUM_WSEQS,
+ };
+ 
++/* ROM firmware variables, which move between ROM versions */
++struct cs40l26_rom_regs {
++	u32 pm_cur_state;
++	u32 halo_state;
++	u32 event_map;
++};
++
++static const struct cs40l26_rom_regs cs40l26_a1_rom_regs = {
++	.pm_cur_state = CS40L26_A1_ROM_PM_CUR_STATE,
++	.halo_state = CS40L26_A1_ROM_HALO_STATE,
++	.event_map = CS40L26_A1_ROM_EVENT_MAP,
++};
++
++/* ROM 8.1.2 */
++static const struct cs40l26_rom_regs cs40l26_b2_rom_regs = {
++	.pm_cur_state = CS40L26_B2_ROM_PM_CUR_STATE,
++	.halo_state = CS40L26_B2_ROM_HALO_STATE,
++	.event_map = CS40L26_B2_ROM_EVENT_MAP,
++};
++
+ struct cs40l26 {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -167,6 +191,7 @@
+ 	bool playing;
+ 	u32 devid;
+ 	u32 revid;
++	const struct cs40l26_rom_regs *rom;
+ 	u32 bst_ipk_ua;
+ 	u32 bst_uv;
+ 	u32 f0_hz;
+@@ -335,7 +360,7 @@
+ 
+ 	/* No ROM effect on the GPI press/release events */
+ 	for (i = 0; i < 2; i++) {
+-		ret = regmap_write(regmap, CS40L26_ROM_EVENT_MAP + i * sizeof(u32),
++		ret = regmap_write(regmap, cs40l26->rom->event_map + i * sizeof(u32),
+ 				   CS40L26_EVENT_MAP_GPI_DISABLE);
+ 		if (ret)
+ 			return ret;
+@@ -351,7 +376,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = regmap_read(regmap, CS40L26_ROM_HALO_STATE, &val);
++	ret = regmap_read(regmap, cs40l26->rom->halo_state, &val);
+ 	if (ret)
+ 		return ret;
+ 	if (val != CS40L26_HALO_STATE_RUN) {
+@@ -360,7 +385,7 @@
+ 	}
+ 
+ 	/* Only kill the core once the ROM firmware is idle */
+-	ret = cs40l26_wait_dsp_state(cs40l26, CS40L26_ROM_PM_CUR_STATE,
++	ret = cs40l26_wait_dsp_state(cs40l26, cs40l26->rom->pm_cur_state,
+ 				     CS40L26_DSP_STATE_STANDBY,
+ 				     CS40L26_DSP_STATE_SHUTDOWN);
+ 	if (ret)
+@@ -794,6 +819,10 @@
+ 	case CS40L26_REVID_A1:
+ 	case CS40L26_REVID_B0:
+ 	case CS40L26_REVID_B1:
++		cs40l26->rom = &cs40l26_a1_rom_regs;
++		break;
++	case CS40L26_REVID_B2:
++		cs40l26->rom = &cs40l26_b2_rom_regs;
+ 		break;
+ 	default:
+ 		return dev_err_probe(cs40l26->dev, -ENODEV,
+@@ -893,6 +922,7 @@
+ 
+ static const struct of_device_id cs40l26_of_match[] = {
+ 	{ .compatible = "cirrus,cs40l26a" },
++	{ .compatible = "cirrus,cs40l27b" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, cs40l26_of_match);

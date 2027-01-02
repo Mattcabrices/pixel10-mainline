@@ -1,0 +1,8 @@
+#!/bin/sh
+# Loads the vibration driver once. Plays nothing.
+say() { echo "vib-start: $*" > /dev/kmsg; }
+mkdir /run/vib-start 2>/dev/null || { say "already run"; exit 1; }
+for m in ff-memless cs_dsp vibra-fix; do
+    /usr/local/bin/module-load-once /usr/local/lib/vib/$m.ko || { say "$m failed, STOP"; exit 1; }
+done
+say "vibration driver loaded"

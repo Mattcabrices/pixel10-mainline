@@ -1,0 +1,85 @@
+From f4ae15fbc40e80b45f96ca92b0a837dd072f6e80 Mon Sep 17 00:00:00 2001
+From: local draft <draft@localhost>
+Date: Fri, 1 Jan 2027 20:39:21 -0500
+Subject: [PATCH 2/4] phy: google: serialize cable state with USB2
+ initialization
+
+Take a runtime PM reference before locking the PHY and accessing its
+registers. Cache orientation under the same lock as init and exit, and
+skip MMIO while USB2 clocks and resets are inactive. This prepares the
+existing session-valid input for a cable monitor.
+
+AI tools were used.
+---
+ drivers/phy/phy-google-usb.c | 25 +++++++++++++++----------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/phy/phy-google-usb.c b/drivers/phy/phy-google-usb.c
+index e298de4..3afe7bc 100644
+--- a/drivers/phy/phy-google-usb.c
++++ b/drivers/phy/phy-google-usb.c
+@@ -16,6 +16,7 @@
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/usb/typec_mux.h>
+@@ -60,6 +61,7 @@ struct google_usb_phy {
+ 	struct typec_switch_dev *sw;
+ 	enum typec_orientation orientation;
+ 	bool orientation_known;
++	bool usb2_initialized;
+ };
+ 
+ static void set_vbus_valid(struct google_usb_phy *gphy)
+@@ -81,18 +83,19 @@ static int google_usb_set_orientation(struct typec_switch_dev *sw,
+ 				      enum typec_orientation orientation)
+ {
+ 	struct google_usb_phy *gphy = typec_switch_get_drvdata(sw);
++	int ret;
+ 
+-	dev_dbg(gphy->dev, "set orientation %d\n", orientation);
+-
+-	gphy->orientation = orientation;
+-	gphy->orientation_known = true;
+-
+-	if (pm_runtime_suspended(gphy->dev))
+-		return 0;
+-
+-	guard(mutex)(&gphy->phy_mutex);
++	ret = pm_runtime_resume_and_get(gphy->dev);
++	if (ret < 0)
++		return ret;
+ 
+-	set_vbus_valid(gphy);
++	scoped_guard(mutex, &gphy->phy_mutex) {
++		gphy->orientation = orientation;
++		gphy->orientation_known = true;
++		if (gphy->usb2_initialized)
++			set_vbus_valid(gphy);
++	}
++	pm_runtime_put(gphy->dev);
+ 
+ 	return 0;
+ }
+@@ -135,6 +138,7 @@ static int google_usb2_phy_init(struct phy *_phy)
+ 	reg |= USBCS_USB2PHY_CFG21_PHY_ENABLE;
+ 	regmap_write(gphy->usb_cfg_regmap, gphy->usb2_cfg_offset + USBCS_USB2PHY_CFG21_OFFSET, reg);
+ 
++	gphy->usb2_initialized = true;
+ 	dev_info(gphy->dev, "usb2 phy initialized (vbus_valid=%d)\n",
+ 		 !gphy->orientation_known || gphy->orientation != TYPEC_ORIENTATION_NONE);
+ 
+@@ -155,6 +159,7 @@ static int google_usb2_phy_exit(struct phy *_phy)
+ 	reg &= ~USBCS_USB2PHY_CFG21_PHY_ENABLE;
+ 	regmap_write(gphy->usb_cfg_regmap, gphy->usb2_cfg_offset + USBCS_USB2PHY_CFG21_OFFSET, reg);
+ 
++	gphy->usb2_initialized = false;
+ 	reset_control_bulk_assert(inst->num_rsts, inst->rsts);
+ 	clk_bulk_disable_unprepare(inst->num_clks, inst->clks);
+ 
+-- 
+2.98.0
+

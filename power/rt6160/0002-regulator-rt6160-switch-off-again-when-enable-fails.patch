@@ -1,0 +1,82 @@
+From ee41364953d4d96236300dcd8dbdd379d3b5930a Mon Sep 17 00:00:00 2001
+From: local draft <draft@localhost>
+Date: Fri, 1 Jan 2027 14:43:04 -0500
+Subject: [PATCH 2/2] regulator: rt6160: switch off again when enable fails
+
+rt6160_enable() raises the enable pin and then writes the cached settings
+back to the chip. If a write fails, it returns an error but leaves the
+pin high and reports the regulator as enabled. The caller believes that
+the supply is off while the output is on with incomplete settings.
+
+Call rt6160_disable() on that error. It also marks the cache dirty again,
+so the next attempt rewrites all settings. Move it above rt6160_enable()
+for this; its code does not change.
+---
+ drivers/regulator/rt6160-regulator.c | 35 ++++++++++++++++------------
+ 1 file changed, 20 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/regulator/rt6160-regulator.c b/drivers/regulator/rt6160-regulator.c
+index e1836a0..602da80 100644
+--- a/drivers/regulator/rt6160-regulator.c
++++ b/drivers/regulator/rt6160-regulator.c
+@@ -53,37 +53,42 @@ static const unsigned int rt6160_ramp_tables[] = {
+ 	1000, 2500, 5000, 10000
+ };
+ 
+-static int rt6160_enable(struct regulator_dev *rdev)
++static int rt6160_disable(struct regulator_dev *rdev)
+ {
+ 	struct rt6160_priv *priv = rdev_get_drvdata(rdev);
+ 
+ 	if (!priv->enable_gpio)
+-		return 0;
++		return -EINVAL;
+ 
+-	gpiod_set_value_cansleep(priv->enable_gpio, 1);
+-	priv->enable_state = true;
++	/* Mark regcache as dirty and cache only before HW disabled */
++	regcache_cache_only(priv->regmap, true);
++	regcache_mark_dirty(priv->regmap);
+ 
+-	usleep_range(RT6160_I2CRDY_TIMEUS, RT6160_I2CRDY_TIMEUS + 100);
++	priv->enable_state = false;
++	gpiod_set_value_cansleep(priv->enable_gpio, 0);
+ 
+-	regcache_cache_only(priv->regmap, false);
+-	return regcache_sync(priv->regmap);
++	return 0;
+ }
+ 
+-static int rt6160_disable(struct regulator_dev *rdev)
++static int rt6160_enable(struct regulator_dev *rdev)
+ {
+ 	struct rt6160_priv *priv = rdev_get_drvdata(rdev);
++	int ret;
+ 
+ 	if (!priv->enable_gpio)
+-		return -EINVAL;
++		return 0;
+ 
+-	/* Mark regcache as dirty and cache only before HW disabled */
+-	regcache_cache_only(priv->regmap, true);
+-	regcache_mark_dirty(priv->regmap);
++	gpiod_set_value_cansleep(priv->enable_gpio, 1);
++	priv->enable_state = true;
+ 
+-	priv->enable_state = false;
+-	gpiod_set_value_cansleep(priv->enable_gpio, 0);
++	usleep_range(RT6160_I2CRDY_TIMEUS, RT6160_I2CRDY_TIMEUS + 100);
+ 
+-	return 0;
++	regcache_cache_only(priv->regmap, false);
++	ret = regcache_sync(priv->regmap);
++	if (ret)
++		rt6160_disable(rdev);
++
++	return ret;
+ }
+ 
+ static int rt6160_is_enabled(struct regulator_dev *rdev)
+-- 
+2.98.0
+

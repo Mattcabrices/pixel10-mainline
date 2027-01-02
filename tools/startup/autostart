@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs once at start. Charge limit first, then vibration and Wi-Fi side by side.
+# No camera, GPU or TPU is switched on here. Storage is only read, then disconnected.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+/usr/local/bin/charge-start
+/usr/local/bin/vib-start &
+/usr/local/bin/net-start &
+wait
+# USB cable driver, so USB comes back after unplugging. Last, with Wi-Fi as the spare route.
+insmod /usr/local/lib/usb/tcpci_maxim_lga.ko && echo "usb-monitor: loaded" > /dev/kmsg
+echo "autostart: done" > /dev/kmsg

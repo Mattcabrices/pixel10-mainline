@@ -1,0 +1,68 @@
+From c1be3a473decda0ccbc7a500bab99bc38c2419a7 Mon Sep 17 00:00:00 2001
+From: local draft <draft@localhost>
+Date: Fri, 1 Jan 2027 20:39:21 -0500
+Subject: [PATCH 4/4] arm64: dts: exynos: mustang: connect the cable monitor
+
+Link the Type-C connector to the USB PHY and enable the monitor. The
+charger and the TCPCI controller driver stay disabled.
+
+dwc3 treats a graph port on its PHY as a sign of an extcon device and
+defers its probe for as long as none appears. usb-role-switch makes it
+skip that check. dr_mode stays "peripheral", so no role switching starts.
+
+AI tools were used.
+---
+ .../boot/dts/exynos/google/lga-mustang.dts    | 26 ++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/google/lga-mustang.dts b/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
+index e668f15..480ae51 100644
+--- a/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
++++ b/arch/arm64/boot/dts/exynos/google/lga-mustang.dts
+@@ -127,10 +127,19 @@
+ 
+ &usb {
+ 	status = "okay";
++
++	/* Without this, dwc3 waits for an extcon behind the PHY graph port. */
++	usb-role-switch;
+ };
+ 
+ &usb_phy {
+ 	status = "okay";
++
++	port {
++		usb_phy_orientation: endpoint {
++			remote-endpoint = <&usb_c_orientation>;
++		};
++	};
+ };
+ 
+ &watchdog_cl0 {
+@@ -152,7 +161,22 @@
+ };
+ 
+ &max77779_tcpc {
+-	status = "disabled";
++	compatible = "google,lga-max77779-tcpc-spmi";
++	status = "okay";
++
++	connector {
++		compatible = "usb-c-connector";
++		power-role = "sink";
++		data-role = "device";
++		pd-disable;
++		typec-power-opmode = "default";
++
++		port {
++			usb_c_orientation: endpoint {
++				remote-endpoint = <&usb_phy_orientation>;
++			};
++		};
++	};
+ };
+ 
+ &max77779_nvmem {
+-- 
+2.98.0
+

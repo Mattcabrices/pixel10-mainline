@@ -1,0 +1,22 @@
+#!/bin/sh
+# Copies the saved Wi-Fi network from userdata, which stays read-only, then joins it.
+say() { echo "net-start: $*" > /dev/kmsg; }
+umask 077
+mkdir /run/net-start 2>/dev/null || { say "already run"; exit 1; }
+i=0; D=
+while [ $i -lt 30 ]; do
+    for s in /sys/class/block/sd*; do
+        grep -qx PARTNAME=userdata $s/uevent 2>/dev/null && [ "$(cat $s/size)" = 462313640 ] && D=${s##*/}
+    done
+    [ -n "$D" ] && [ -b /dev/$D ] && break
+    i=$((i+1)); sleep 1
+done
+[ -n "$D" ] && [ -b /dev/$D ] || { say "no userdata, STOP"; exit 1; }
+[ "$(dd if=/dev/$D bs=1 skip=1144 count=12 2>/dev/null)" = mustang-data ] || { say "not our storage, STOP"; exit 1; }
+mkdir -p /run/net-start/m /run/wifi
+# noload: do not replay the journal, so nothing is written
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/$D /run/net-start/m || { say "storage not readable, STOP"; exit 1; }
+[ -s /run/net-start/m/private/wpa.conf ] && cp /run/net-start/m/private/wpa.conf /run/wifi/wpa.conf
+umount /run/net-start/m || { say "storage still connected (read-only)"; exit 1; }
+[ -s /run/wifi/wpa.conf ] || { say "no saved network"; exit 1; }
+if /usr/local/bin/wifi-join saved > /run/wifi/join.log 2>&1; then say "$(tail -n 1 /run/wifi/join.log)"; else say "could not join"; fi
