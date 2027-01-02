@@ -9,7 +9,7 @@ or missing, please open an issue and it will be fixed.
   contributors: the Pixel 10 kernel port that everything here runs on.
   **Derek Ross** maintains omamobile.
 - **Ryan Saari**, also for the AoC, GSA and Bluetooth drivers the `bluetooth/` tests use ([saariuslystoned](https://github.com/saariuslystoned)): the Laguna GPU
-  support in the PowerVR kernel driver, its clock driver and device tree
+  support in the PowerVR kernel driver, its clock driver and device tree, the display and panel drivers
   ([linux-omamobile PR 487](https://github.com/omamobile/linux-omamobile/pull/487)), and the
   FreePVR package for omamobile
   ([omamobile PR 1455](https://github.com/omamobile/omamobile/pull/1455)).
@@ -80,7 +80,7 @@ who made the decisions, approved each phone test and handled the phone.
   **Gemini** found the GSA send timeout and the refused power call; Claude checked and fixed them.
 - **Camera**: **Gemini** wrote the sensor driver and its tests; Claude repaired both, built them and ran them. **Codex** studied how the cameras are powered.
 - **USB replug** (`usb/replug/`): **Codex** wrote the patches. Claude found why they were not enough, added the data switch and the start-up fix, and tested them on the phone.
-- **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first. For the
+- **Vibration, RT6160 fixes, startup scripts and the display fix** (`patches/kernel/0016`): Claude. Gemini and Codex worked on the vibration problem first. For the
   Bluetooth start, **Grok** wrote an earlier script, and **Gemini** and **Codex** reviewed it.
 - Other AI tools: research, drafts and reviews.
 

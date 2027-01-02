@@ -23,7 +23,7 @@ written by AI.
 | Part | State |
 |---|---|
 | Boot | Works from slot B, running from memory. Android stays on slot A |
-| Screen | Console and brightness control work |
+| Screen | Console and brightness control work. Programs are told once per picture, when the hardware starts sending it (`patches/kernel/0016`) |
 | GPU power, clock, firmware start | Work |
 | GPU temperature sensor | Works while the GPU driver is running |
 | GPU compute through Vulkan | **81,367 small jobs, every answer checked, 0 wrong**, 35 °C peak |

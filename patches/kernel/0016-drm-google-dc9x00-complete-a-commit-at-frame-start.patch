@@ -1,0 +1,103 @@
+Subject: TEST: drm/google: dc9x00: complete a commit when its frame starts
+
+The driver told a program that its picture was done at the panel's ready
+signal (TE) or when a frame had been sent, whichever came first. The second
+signal often belonged to the picture before. A quick program then replaced
+pictures that had never been sent.
+
+Complete the commit at frame start, and only if one is waiting. The hardware
+then reads the new buffer and no longer needs the old one. Count the vblank
+first. Also stop ignoring underrun warnings for the next picture, and remove
+use_te_sync, which only chose the signal that counted as done.
+
+On one Pixel 10 Pro XL, 3 seconds: 721 pictures reported and 361 sent before,
+361 and 361 after, in 3 of 3 runs. The underrun part was only tested in a
+simulation.
+
+Apply after 0006. Local test build, not for submission.
+
+---
+diff --git a/drivers/gpu/drm/google/lga-dc9x00-drv.c b/drivers/gpu/drm/google/lga-dc9x00-drv.c
+--- a/drivers/gpu/drm/google/lga-dc9x00-drv.c
++++ b/drivers/gpu/drm/google/lga-dc9x00-drv.c
+@@ -49,10 +49,6 @@
+ #include "lga-dc9x00-internal.h"
+ #include "lga-dc9x00-regs.h"
+ 
+-static bool use_te_sync = true;
+-module_param(use_te_sync, bool, 0644);
+-MODULE_PARM_DESC(use_te_sync, "Synchronize DC9x00 Output0 command frames to panel TE (default: Y)");
+-
+ static int te_sel;
+ module_param(te_sel, int, 0644);
+ MODULE_PARM_DESC(te_sel, "DC9x00 OUTPUT0_TE_SEL value (default: 0 matching stock vs_drm)");
+@@ -314,9 +310,7 @@
+ 	if (!READ_ONCE(pipe->active))
+ 		return;
+ 
+-	if ((st0 & underrun) &&
+-	    READ_ONCE(pipe->underrun_enabled) &&
+-	    READ_ONCE(pipe->frame_pending)) {
++	if ((st0 & underrun) && READ_ONCE(pipe->underrun_enabled)) {
+ 		atomic64_inc(&pipe->irq_underrun);
+ 		/* Report at most one underrun IRQ per frame; FRM_START re-arms. */
+ 		dc9x00_set_underrun_irq(pipe, false);
+@@ -325,26 +319,33 @@
+ 				     pipe->id, st0);
+ 	}
+ 
+-	if (st0 & frm_start) {
+-		atomic64_inc(&pipe->irq_frm_start);
+-		if (!(st0 & frm_done) && READ_ONCE(pipe->frame_pending))
+-			dc9x00_set_underrun_irq(pipe, true);
++	/* Count the vblank first, so a completed commit reports this one. */
++	if (st0 & te_rising) {
++		atomic64_inc(&pipe->irq_te);
++		drm_crtc_handle_vblank(&pipe->crtc);
+ 	}
+ 
+ 	if (st0 & frm_done) {
+ 		atomic64_inc(&pipe->irq_frm_done);
+ 		dc9x00_set_underrun_irq(pipe, false);
+-		WRITE_ONCE(pipe->frame_pending, false);
+-	}
+-
+-	if (st0 & te_rising) {
+-		atomic64_inc(&pipe->irq_te);
+-		drm_crtc_handle_vblank(&pipe->crtc);
+ 	}
+ 
+-	if ((st0 & frm_done) || (use_te_sync && (st0 & te_rising))) {
+-		timer_delete(&pipe->commit_watchdog);
+-		dc9x00_complete_pending_event(pipe);
++	if (st0 & frm_start) {
++		atomic64_inc(&pipe->irq_frm_start);
++		if (READ_ONCE(pipe->frame_pending)) {
++			WRITE_ONCE(pipe->frame_pending, false);
++			if (!(st0 & frm_done))
++				dc9x00_set_underrun_irq(pipe, true);
++
++			/*
++			 * The hardware now reads the new framebuffer and no
++			 * longer needs the old one. TE only says that the panel
++			 * is ready, and FRM_DONE may belong to the frame before
++			 * this commit, so neither can complete it.
++			 */
++			timer_delete(&pipe->commit_watchdog);
++			dc9x00_complete_pending_event(pipe);
++		}
+ 	}
+ }
+ 
+@@ -1063,9 +1064,9 @@
+ 	unsigned int i;
+ 	int ret;
+ 
+-	seq_printf(m, "active_mask=%#x num_pipes=%u use_te_sync=%d te_sel=%d cmd_opt=%d\n",
++	seq_printf(m, "active_mask=%#x num_pipes=%u te_sel=%d cmd_opt=%d\n",
+ 		   READ_ONCE(priv->active_mask), priv->num_pipes,
+-		   use_te_sync, te_sel, cmd_opt);
++		   te_sel, cmd_opt);
+ 	for (i = 0; i < priv->num_pipes; i++) {
+ 		struct dc9x00_pipe *pipe = &priv->pipes[i];
+ 
