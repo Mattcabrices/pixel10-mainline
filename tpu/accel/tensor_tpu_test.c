@@ -14,10 +14,14 @@
 #include <linux/dma-mapping.h>
 #include <linux/genalloc.h>
 #include <linux/iosys-map.h>
+#include <linux/irq.h>
 #include <linux/kthread.h>
+#include <linux/random.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/vmalloc.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_syncobj.h>
@@ -40,6 +44,11 @@ struct fake_gsa {
 	int start_ret;
 	int start_state_after;
 	int shutdown_ret;
+	int state_after_shutdown;
+	bool shutdown_seen;
+	int unload_ret;
+	struct completion *shutdown_entered;
+	struct completion *shutdown_continue;
 	int timeout_cmd;	/* command that times out, or -1 */
 	bool timeout_get_state;
 	enum gsa_tpu_cmd log[FAKE_LOG_MAX];
@@ -49,10 +58,33 @@ struct fake_gsa {
 	unsigned int header_allocs;
 	unsigned int header_frees;
 	unsigned int pins;
+	unsigned int starts;
+	unsigned int cmds;
+	int fw_ret;
+	int handshake_ret;
 	void *header;
 };
 
 static struct fake_gsa fake;
+
+/* Power domain shared by the TPU and its SMMU, used by the power tests. */
+static struct {
+	struct generic_pm_domain genpd;
+	struct kunit *test;
+	struct device *smmu;
+	void __iomem *smmu_regs;
+	bool in_use;
+	bool powered;
+	bool smmu_broken;	/* SMMU does not translate after power-up */
+	unsigned int offs;
+	unsigned int bad;	/* broken safety rules */
+} fake_pm;
+
+static void fake_pm_need_power(void)
+{
+	if (fake_pm.in_use && !fake_pm.powered)
+		fake_pm.bad++;
+}
 static void *fake_mem;
 static phys_addr_t fake_base;
 
@@ -284,10 +316,19 @@ static void fake_log(enum gsa_tpu_cmd cmd)
 static int fake_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
 {
 	fake_log(cmd);
+	fake.cmds++;
+	fake_pm_need_power();
+	if (cmd == GSA_TPU_START) {
+		fake.starts++;
+		if (fake_pm.in_use && readl(fake_pm.smmu_regs + 0x20) != 1)
+			fake_pm.bad++;
+	}
 	if (fake.timeout_cmd == cmd)
 		return -ETIMEDOUT;
 	switch (cmd) {
 	case GSA_TPU_GET_STATE:
+		if (fake.shutdown_seen && fake.state_after_shutdown >= 0)
+			return fake.state_after_shutdown;
 		if (fake.timeout_get_state)
 			return -ETIMEDOUT;
 		if (fake.loaded_once && fake.state_after_load >= 0)
@@ -300,6 +341,13 @@ static int fake_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
 			fake.state = fake.start_state_after;
 		return fake.start_ret;
 	case GSA_TPU_SHUTDOWN:
+		fake.shutdown_seen = true;
+		if (fake.shutdown_entered) {
+			complete(fake.shutdown_entered);
+			if (!wait_for_completion_timeout(fake.shutdown_continue,
+						 msecs_to_jiffies(3000)))
+				return -ETIMEDOUT;
+		}
 		if (fake.shutdown_ret)
 			return fake.shutdown_ret;
 		fake.state = GSA_TPU_STATE_LOADED;
@@ -312,6 +360,7 @@ static int fake_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
 static int fake_gsa_load(struct device *gsa, dma_addr_t meta, phys_addr_t body)
 {
 	fake.loads++;
+	fake_pm_need_power();
 	if (fake.load_ret == -ETIMEDOUT)
 		return -ETIMEDOUT;
 	if (fake.load_ret)
@@ -330,6 +379,9 @@ static int fake_gsa_load_pq(struct device *gsa, dma_addr_t meta,
 static int fake_gsa_unload(struct device *gsa)
 {
 	fake.unloads++;
+	if (fake.unload_ret)
+		return fake.unload_ret;
+	fake_pm_need_power();
 	fake.state = GSA_TPU_STATE_INACTIVE;
 	return 0;
 }
@@ -342,8 +394,11 @@ static void *fake_memremap(phys_addr_t paddr, size_t size, unsigned long flags)
 	return (u8 *)fake_mem + (paddr - fake_base);
 }
 
+static void fake_pm_need_ref(void);
+
 static void fake_memunmap(void *vaddr)
 {
+	fake_pm_need_ref();
 }
 
 static unsigned int fake_count_cmd(enum gsa_tpu_cmd cmd)
@@ -365,6 +420,53 @@ struct tensor_test_ctx {
 	void *smmu;
 };
 
+/* Recovery must hold power itself once every client's reference is gone. */
+static void fake_pm_need_ref(void)
+{
+	struct tensor_test_ctx *c = fake_pm.in_use ? fake_pm.test->priv : NULL;
+
+	if (c && c->hw.recovering && !atomic_read(&c->tpu.dev->power.usage_count))
+		fake_pm.bad++;
+}
+
+static int fake_get_firmware(struct tensor_tpu *tpu, const struct firmware **fw,
+			     struct tensor_fw_layout *lay)
+{
+	struct tensor_test_ctx *c = container_of(tpu, struct tensor_test_ctx, tpu);
+	struct firmware *copy;
+
+	if (fake.fw_ret)
+		return fake.fw_ret;
+	copy = kzalloc_obj(*copy);
+	if (!copy)
+		return -ENOMEM;
+	copy->size = c->fw.size;
+	copy->data = vzalloc(copy->size);
+	if (!copy->data) {
+		kfree(copy);
+		return -ENOMEM;
+	}
+	*fw = copy;
+	*lay = c->lay;
+	return 0;
+}
+
+static int fake_check_domain(struct device *dev, struct device *smmu)
+{
+	return 0;
+}
+
+static int fake_install_image_mappings(struct tensor_tpu *tpu,
+				       const struct tensor_image_config *cfg)
+{
+	return 0;
+}
+
+static int fake_fw_handshake(struct tensor_tpu_hw *hw)
+{
+	return fake.handshake_ret;
+}
+
 static int tensor_test_init(struct kunit *test)
 {
 	struct tensor_test_ctx *c;
@@ -379,10 +481,13 @@ static int tensor_test_init(struct kunit *test)
 	memset(&fake, 0, sizeof(fake));
 	memset(&fake_iommu, 0, sizeof(fake_iommu));
 	memset(&fake_vmbox, 0, sizeof(fake_vmbox));
+	memset(&fake_pm, 0, sizeof(fake_pm));
 	fake.timeout_cmd = -1;
+	fake.fw_ret = -ENOENT;
 	fake.start_ret = GSA_TPU_STATE_RUNNING;
 	fake.start_state_after = -1;
 	fake.state_after_load = -1;
+	fake.state_after_shutdown = -1;
 
 	if (!fake_mem) {
 		fake_mem = kzalloc(FAKE_MEM_SIZE, GFP_KERNEL);
@@ -398,10 +503,11 @@ static int tensor_test_init(struct kunit *test)
 	mutex_init(&c->hw.lock);
 	c->hw.gsa = dev;
 	c->hw.smmu = dev;
-	c->hw.regs = c->regs;
-	c->hw.smmu_base = c->smmu;
+	c->hw.regs = (void __iomem *)c->regs;
+	c->hw.smmu_base = (void __iomem *)c->smmu;
 	c->tpu.dev = dev;
 	c->tpu.hw = &c->hw;
+	pm_runtime_enable(dev);
 	tensor_tpu_ctx_init(&c->tpu);
 	tensor_mbox_init(&c->hw.kci, dev, c->hw.regs + TPU_MBOX_KCI_OFFSET, -1,
 			 TPU_KCI_QUEUE_SIZE, sizeof(struct tensor_kci_cmd),
@@ -419,6 +525,11 @@ static int tensor_test_init(struct kunit *test)
 	kunit_activate_static_stub(test, tensor_gsa_unload, fake_gsa_unload);
 	kunit_activate_static_stub(test, tensor_memremap, fake_memremap);
 	kunit_activate_static_stub(test, tensor_memunmap, fake_memunmap);
+	kunit_activate_static_stub(test, tensor_get_firmware, fake_get_firmware);
+	kunit_activate_static_stub(test, tensor_check_domain, fake_check_domain);
+	kunit_activate_static_stub(test, tensor_install_image_mappings,
+				   fake_install_image_mappings);
+	kunit_activate_static_stub(test, tensor_fw_handshake, fake_fw_handshake);
 	kunit_activate_static_stub(test, tensor_iommu_domain_alloc,
 				   fake_iommu_domain_alloc);
 	kunit_activate_static_stub(test, tensor_iommu_domain_free,
@@ -650,8 +761,6 @@ static void tensor_test_shutdown_holds_power(struct kunit *test)
 	c->hw.smmu = smmu;
 	dev->pm_domain = domain;
 	smmu->pm_domain = domain;
-	pm_runtime_get_noresume(dev);
-	pm_runtime_get_noresume(smmu);
 	dev_count = atomic_read(&dev->power.usage_count);
 	smmu_count = atomic_read(&smmu->power.usage_count);
 	c->hw.power_held = true;
@@ -665,13 +774,11 @@ static void tensor_test_shutdown_holds_power(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, c->hw.dead);
 	KUNIT_EXPECT_TRUE(test, c->hw.power_held);
 	KUNIT_EXPECT_EQ(test, fake.pins, 1u);
-	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), dev_count);
-	KUNIT_EXPECT_EQ(test, atomic_read(&smmu->power.usage_count), smmu_count);
+	/* One extra reference each, for good, however often this is tried. */
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), dev_count + 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&smmu->power.usage_count), smmu_count + 1);
 	KUNIT_EXPECT_EQ(test, fake_count_cmd(GSA_TPU_SHUTDOWN), 1u);
 	KUNIT_EXPECT_EQ(test, fake.unloads, 0u);
-	if (atomic_read(&dev->power.usage_count) == dev_count)
-		pm_runtime_put_noidle(dev);
-	pm_runtime_put_noidle(smmu);
 	dev->pm_domain = NULL;
 	smmu->pm_domain = NULL;
 }
@@ -2467,6 +2574,8 @@ static void tensor_test_submit_v2_timeout_and_dead(struct kunit *test)
 	struct page *page = virt_to_page(fake_mem);
 	u64 iova;
 
+	c->hw.reset_count = TENSOR_RESET_LIMIT;
+
 	KUNIT_ASSERT_EQ(test, tensor_setup_shared_and_queues(&c->tpu, &c->lay), 0);
 	tensor_setup_running_with_shared(c);
 	mb->enabled = true;
@@ -2531,6 +2640,8 @@ static void tensor_test_vii_jobs(struct kunit *test)
 	struct tensor_vii_resp *ring;
 	struct tensor_ctx *ctx;
 	struct dma_fence *fence;
+
+	c->hw.reset_count = TENSOR_RESET_LIMIT;
 
 	KUNIT_ASSERT_EQ(test, tensor_setup_shared_and_queues(&c->tpu, &c->lay), 0);
 	tensor_setup_running_with_shared(c);
@@ -2903,7 +3014,1053 @@ static void tensor_test_vmbox_unbind_with_open_file(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 1u);
 }
 
+/* Power-up loses the SMMU registers. Only the SMMU's own resume restores them. */
+static int fake_power_on(struct generic_pm_domain *genpd)
+{
+	writel(0, fake_pm.smmu_regs + 0x20);
+	writel(0, fake_pm.smmu_regs + 0x24);
+	fake_pm.powered = true;
+	return 0;
+}
+
+static int fake_power_off(struct generic_pm_domain *genpd)
+{
+	if (fake.state != GSA_TPU_STATE_INACTIVE)
+		fake_pm.bad++;
+	fake_pm.powered = false;
+	fake_pm.offs++;
+	return 0;
+}
+
+static int fake_smmu_suspend(struct device *dev)
+{
+	if (fake.state != GSA_TPU_STATE_INACTIVE)
+		fake_pm.bad++;
+	writel(0, fake_pm.smmu_regs + 0x20);
+	writel(0, fake_pm.smmu_regs + 0x24);
+	return 0;
+}
+
+static int fake_smmu_resume(struct device *dev)
+{
+	fake_pm_need_power();
+	if (fake_pm.smmu_broken)
+		return 0;
+	writel(1, fake_pm.smmu_regs + 0x20);
+	writel(1, fake_pm.smmu_regs + 0x24);
+	writel(BIT(20), fake_pm.smmu_regs + 0x44);
+	return 0;
+}
+
+static const struct dev_pm_ops fake_smmu_pm = {
+	RUNTIME_PM_OPS(fake_smmu_suspend, fake_smmu_resume, NULL)
+};
+
+/* The autosuspend worker needs the test's stubs too. */
+static int fake_tpu_suspend(struct device *dev)
+{
+	struct kunit *prev = current->kunit_test;
+	int ret;
+
+	current->kunit_test = fake_pm.test;
+	ret = tensor_tpu_pm_ops.runtime_suspend(dev);
+	current->kunit_test = prev;
+	return ret;
+}
+
+static const struct dev_pm_ops fake_tpu_pm = {
+	RUNTIME_PM_OPS(fake_tpu_suspend, NULL, NULL)
+};
+
+static const struct device_type fake_smmu_type = { .name = "smmu", .pm = &fake_smmu_pm };
+static const struct device_type fake_tpu_type = { .name = "tpu", .pm = &fake_tpu_pm };
+
+static void fake_pm_cleanup(void *data)
+{
+	struct tensor_test_ctx *c = data;
+
+	if (pm_runtime_enabled(c->tpu.dev))
+		pm_runtime_disable(c->tpu.dev);
+	pm_runtime_disable(fake_pm.smmu);
+	device_link_remove(c->tpu.dev, fake_pm.smmu);
+	pm_genpd_remove_device(c->tpu.dev);
+	pm_genpd_remove_device(fake_pm.smmu);
+	pm_genpd_remove(&fake_pm.genpd);
+	irq_free_descs(c->hw.kci.irq, 2);
+}
+
+/* A stopped, unpowered TPU behind a real power domain and supplier link. */
+static void tensor_setup_power(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct device *dev = c->tpu.dev;
+	struct device *smmu = kunit_device_register(test, "fake-smmu");
+	int irq, i;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, smmu);
+	irq = irq_alloc_descs(-1, 1, 2, NUMA_NO_NODE);
+	KUNIT_ASSERT_GT(test, irq, 0);
+	for (i = 0; i < 2; i++)
+		irq_set_chip_and_handler(irq + i, &dummy_irq_chip, handle_simple_irq);
+	c->hw.kci.irq = irq;
+	c->hw.vii.irq = irq + 1;
+
+	c->hw.smmu = smmu;
+	fake.fw_ret = 0;
+	fake_pm.test = test;
+	fake_pm.smmu = smmu;
+	fake_pm.smmu_regs = (void __iomem *)c->smmu;
+	fake_pm.genpd.name = "fake-tpu-pd";
+	fake_pm.genpd.power_on = fake_power_on;
+	fake_pm.genpd.power_off = fake_power_off;
+	fake_pm.in_use = true;
+
+	/* A PM domain can only be set while no driver is bound. */
+	device_release_driver(dev);
+	device_release_driver(smmu);
+	dev_set_drvdata(dev, &c->tpu);
+	dev->type = &fake_tpu_type;
+	smmu->type = &fake_smmu_type;
+	KUNIT_ASSERT_EQ(test, pm_genpd_init(&fake_pm.genpd, NULL, true), 0);
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_device(&fake_pm.genpd, smmu), 0);
+	KUNIT_ASSERT_EQ(test, pm_genpd_add_device(&fake_pm.genpd, dev), 0);
+	pm_runtime_enable(smmu);
+	KUNIT_ASSERT_NOT_NULL(test, device_link_add(dev, smmu, DL_FLAG_STATELESS |
+						    DL_FLAG_PM_RUNTIME));
+	/* Long enough that only an explicit suspend happens, as a default. */
+	pm_runtime_set_autosuspend_delay(dev, 3600 * MSEC_PER_SEC);
+	pm_runtime_use_autosuspend(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, fake_pm_cleanup, c), 0);
+}
+
+static void tensor_expect_off(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+
+	/* The supplier is put asynchronously. */
+	pm_runtime_suspend(fake_pm.smmu);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(c->tpu.dev));
+	KUNIT_EXPECT_FALSE(test, fake_pm.powered);
+	KUNIT_EXPECT_EQ(test, fake.state, GSA_TPU_STATE_INACTIVE);
+	KUNIT_EXPECT_FALSE(test, c->hw.fw_running);
+	KUNIT_EXPECT_FALSE(test, c->hw.power_held);
+	KUNIT_EXPECT_NULL(test, c->hw.shared_vaddr);
+	KUNIT_EXPECT_FALSE(test, c->hw.dead);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->tpu.dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, fake.header_allocs, fake.header_frees);
+	KUNIT_EXPECT_EQ(test, fake_pm.bad, 0u);
+}
+
+/*
+ * After pm_runtime_force_suspend(). A domain stays on while a member has
+ * runtime PM disabled. At unbind the driver core detaches the device next, and
+ * system sleep has its own power-off. Here, enable it and idle the SMMU again.
+ */
+static void tensor_enable_and_expect_off(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+
+	pm_runtime_get_sync(fake_pm.smmu);
+	pm_runtime_enable(c->tpu.dev);
+	pm_runtime_put_sync(fake_pm.smmu);
+	tensor_expect_off(test);
+}
+
+/* Dead: power and SMMU stay on whatever is tried, and GSA is left alone. */
+static void tensor_expect_quarantined(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	unsigned int cmds = fake.cmds, loads = fake.loads, unloads = fake.unloads;
+	struct tensor_ctx *ctx;
+
+	KUNIT_EXPECT_TRUE(test, c->hw.dead);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), -EIO);
+	tensor_ctx_close(ctx);
+	KUNIT_EXPECT_LT(test, pm_runtime_suspend(c->tpu.dev), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_suspend(c->tpu.dev), -EBUSY);
+	KUNIT_EXPECT_LT(test, pm_runtime_suspend(fake_pm.smmu), 0);
+	KUNIT_EXPECT_EQ(test, c->tpu.dev->power.runtime_error, 0);
+	KUNIT_EXPECT_TRUE(test, fake_pm.powered);
+	KUNIT_EXPECT_EQ(test, readl(fake_pm.smmu_regs + 0x20), 1u);
+	KUNIT_EXPECT_EQ(test, fake_pm.offs, 0u);
+	KUNIT_EXPECT_EQ(test, fake.pins, 1u);
+	KUNIT_EXPECT_EQ(test, fake.cmds, cmds);
+	KUNIT_EXPECT_EQ(test, fake.loads, loads);
+	KUNIT_EXPECT_EQ(test, fake.unloads, unloads);
+	KUNIT_EXPECT_EQ(test, fake_pm.bad, 0u);
+}
+
+/* Opening starts nothing, first use does, and the last user gone stops it. */
+static void tensor_test_pm_first_use_to_idle(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct device *dev = c->tpu.dev;
+	struct tensor_ctx *a, *b;
+	unsigned int i;
+
+	tensor_setup_power(test);
+	for (i = 1; i <= 3; i++) {
+		a = tensor_ctx_create(&c->tpu);
+		b = tensor_ctx_create(&c->tpu);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, b);
+		KUNIT_EXPECT_EQ(test, fake.starts, i - 1);
+		KUNIT_EXPECT_FALSE(test, fake_pm.powered);
+
+		KUNIT_ASSERT_EQ(test, tensor_ctx_activate(a), 0);
+		KUNIT_EXPECT_EQ(test, fake.starts, i);
+		KUNIT_EXPECT_EQ(test, fake.loads, i);
+		KUNIT_EXPECT_TRUE(test, c->hw.kci.enabled);
+		KUNIT_EXPECT_TRUE(test, c->hw.vii.enabled);
+		/* What the last session left behind must be gone. */
+		KUNIT_EXPECT_FALSE(test, c->hw.vii.protocol_error);
+		KUNIT_EXPECT_GE(test, c->hw.kci.next_seq, i == 1 ? 0ull : 77ull);
+
+		/* The second client joins, and activating twice counts once. */
+		KUNIT_ASSERT_EQ(test, tensor_ctx_activate(b), 0);
+		KUNIT_ASSERT_EQ(test, tensor_ctx_activate(b), 0);
+		KUNIT_EXPECT_EQ(test, fake.starts, i);
+
+		/* An idle client has state in the firmware: no power-off. */
+		tensor_ctx_close(a);
+		KUNIT_EXPECT_LT(test, pm_runtime_suspend(dev), 0);
+		KUNIT_EXPECT_TRUE(test, b->vmbox_active);
+		KUNIT_EXPECT_TRUE(test, c->hw.fw_running);
+		KUNIT_EXPECT_EQ(test, fake.unloads, i - 1);
+
+		/* The last close arms the timer and does not stop at once. */
+		tensor_ctx_close(b);
+		KUNIT_EXPECT_TRUE(test, c->hw.fw_running);
+		KUNIT_EXPECT_NE(test, pm_runtime_autosuspend_expiration(dev), 0ull);
+		c->hw.vii.protocol_error = true;
+		c->hw.kci.next_seq = 77;
+		writel(0, c->hw.kci.base + 0x1804);
+		KUNIT_EXPECT_EQ(test, pm_runtime_suspend(dev), 0);
+		KUNIT_EXPECT_EQ(test, fake.unloads, i);
+		/* Late doorbells are cleared, or the next start would fail. */
+		KUNIT_EXPECT_EQ(test, readl(c->hw.kci.base + 0x1804), 1u);
+		tensor_expect_off(test);
+		KUNIT_EXPECT_EQ(test, fake_pm.offs, i);
+	}
+}
+
+/* The timer itself, on the PM workqueue. A new client restarts the TPU. */
+static void tensor_test_pm_autosuspend(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+	unsigned int i, ms;
+
+	tensor_setup_power(test);
+	pm_runtime_set_autosuspend_delay(c->tpu.dev, 20);
+	for (i = 1; i <= 2; i++) {
+		ctx = tensor_ctx_create(&c->tpu);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+		KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+		msleep(60);
+		KUNIT_EXPECT_TRUE(test, c->hw.fw_running);
+		tensor_ctx_close(ctx);
+		for (ms = 0; ms < 2000 && !pm_runtime_status_suspended(c->tpu.dev); ms += 10)
+			msleep(10);
+		tensor_expect_off(test);
+		KUNIT_EXPECT_EQ(test, fake_pm.offs, i);
+		KUNIT_EXPECT_EQ(test, fake.starts, i);
+	}
+}
+
+/* A start that fails cleanly reports an error, leaks nothing, and can be retried. */
+static void tensor_test_pm_start_fails(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+	unsigned int step;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	for (step = 0; step < 6; step++) {
+		unsigned int starts = fake.starts;
+
+		fake.fw_ret = step == 0 ? -ENOENT : 0;
+		fake_pm.smmu_broken = step == 1;
+		fake.load_ret = step == 2 ? -EIO : 0;
+		fake.start_ret = step == 3 ? -EIO : GSA_TPU_STATE_RUNNING;
+		fake.handshake_ret = step == 4 ? -ETIMEDOUT : 0;
+		if (step == 5)
+			fake.fw_ret = -ENOMEM;
+
+		KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx),
+				step == 5 ? -ENOMEM : -ENODEV);
+		KUNIT_EXPECT_EQ(test, fake.starts - starts, step == 3 || step == 4);
+		KUNIT_EXPECT_FALSE(test, ctx->domain_attached);
+		KUNIT_EXPECT_EQ(test, fake_vmbox.alloc_calls, 0u);
+		KUNIT_EXPECT_FALSE(test, c->hw.kci.irq_requested);
+		KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+		tensor_expect_off(test);
+		KUNIT_EXPECT_EQ(test, fake_pm.offs, step + 1);
+	}
+
+	fake.fw_ret = 0;
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), 0);
+
+	/* A refused VMBOX gives its reference back too. */
+	tensor_ctx_close(ctx);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	fake_vmbox.alloc_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), -EIO);
+	tensor_ctx_close(ctx);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+	tensor_expect_off(test);
+	KUNIT_EXPECT_EQ(test, fake_pm.offs, step + 1);
+}
+
+/* Unknown state after START: the first user gets -EIO and power stays on. */
+static void tensor_test_pm_start_timeout(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	fake.timeout_cmd = GSA_TPU_START;
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), -EIO);
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	tensor_ctx_close(ctx);
+	tensor_expect_quarantined(test);
+}
+
+/* GSA refuses the idle shutdown: power must survive the runtime suspend. */
+static void tensor_test_pm_stop_refused(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+	tensor_ctx_close(ctx);
+	fake.shutdown_ret = GSA_TPU_STATE_RUNNING;
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), -EBUSY);
+	KUNIT_EXPECT_EQ(test, fake.unloads, 0u);
+	KUNIT_EXPECT_NOT_NULL(test, c->hw.shared_vaddr);
+	tensor_expect_quarantined(test);
+}
+
+/* A client lost to a timeout never lets the TPU power off. */
+static void tensor_test_pm_client_quarantined(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+	fake_vmbox.release_ret = -ETIMEDOUT;
+	tensor_ctx_close(ctx);
+	tensor_expect_quarantined(test);
+	tensor_ctx_put(ctx);
+}
+
+/* System sleep: refused with a client, otherwise the TPU is stopped first. */
+static void tensor_test_pm_system_sleep(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct device *dev = c->tpu.dev;
+	struct tensor_ctx *ctx;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+
+	/* The PM core holds a reference across system sleep. */
+	pm_runtime_get_noresume(dev);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_suspend(dev), -EBUSY);
+	pm_runtime_put_noidle(dev);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_enabled(dev));
+	KUNIT_EXPECT_TRUE(test, c->hw.fw_running);
+	KUNIT_EXPECT_FALSE(test, c->hw.dead);
+	KUNIT_EXPECT_EQ(test, fake.unloads, 0u);
+	tensor_ctx_close(ctx);
+
+	/* Idle, but the timer has not fired yet. */
+	pm_runtime_get_noresume(dev);
+	KUNIT_EXPECT_EQ(test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, fake.unloads, 1u);
+	pm_runtime_put_noidle(dev);
+	tensor_enable_and_expect_off(test);
+
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), 0);
+	KUNIT_EXPECT_EQ(test, fake.starts, 2u);
+	tensor_ctx_close(ctx);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(dev), 0);
+	tensor_expect_off(test);
+}
+
+/* Unbind with a file open, then again with the TPU already off. */
+static void tensor_test_pm_unbind(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct device *dev = c->tpu.dev;
+	struct tensor_ctx *ctx;
+	unsigned int cmds;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+	tensor_ctx_fini_all(&c->tpu);
+	tensor_tpu_hw_fini(&c->tpu);
+	KUNIT_EXPECT_EQ(test, fake.unloads, 1u);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(dev));
+	/* Exactly one disable, or the next probe could not enable it. */
+	KUNIT_EXPECT_TRUE(test, dev->power.disable_depth == 1);
+
+	tensor_enable_and_expect_off(test);
+
+	/* The old file outlives the driver and must not touch power. */
+	cmds = fake.cmds;
+	c->tpu.hw = NULL;
+	tensor_ctx_close(ctx);
+	c->tpu.hw = &c->hw;
+
+	pm_runtime_use_autosuspend(dev);
+	tensor_tpu_hw_fini(&c->tpu);
+	KUNIT_EXPECT_EQ(test, fake.cmds, cmds);
+	tensor_expect_off(test);
+}
+
+/* The stop at unbind is refused: same quarantine as anywhere else. */
+static void tensor_test_pm_unbind_refused(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *ctx;
+
+	tensor_setup_power(test);
+	ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(ctx), 0);
+	fake.timeout_cmd = GSA_TPU_SHUTDOWN;
+	tensor_ctx_fini_all(&c->tpu);
+	tensor_tpu_hw_fini(&c->tpu);
+	tensor_ctx_close(ctx);
+	c->tpu.unplugging = false;
+	tensor_expect_quarantined(test);
+}
+
+#define PM_RACE_THREADS	4
+#define PM_RACE_ROUNDS	4
+#define PM_RACE_LOOPS	2	/* the fake IOMMU has 32 domains */
+
+struct tensor_pm_race {
+	struct kunit *test;
+	struct completion done;
+	int ret;
+};
+
+static int tensor_pm_race_fn(void *data)
+{
+	struct tensor_pm_race *r = data;
+	struct tensor_test_ctx *c = r->test->priv;
+	struct tensor_ctx *ctx;
+	unsigned int i;
+
+	current->kunit_test = r->test;
+	for (i = 0; i < PM_RACE_LOOPS && !r->ret; i++) {
+		ctx = tensor_ctx_create(&c->tpu);
+		if (IS_ERR(ctx)) {
+			r->ret = PTR_ERR(ctx);
+			break;
+		}
+		r->ret = tensor_ctx_activate(ctx);
+		if (!r->ret && !READ_ONCE(c->hw.fw_running))
+			r->ret = -EINVAL;
+		usleep_range(0, 500);
+		tensor_ctx_close(ctx);
+		usleep_range(0, get_random_u32_inclusive(1, 20000));
+	}
+	current->kunit_test = NULL;
+	complete(&r->done);
+	return 0;
+}
+
+/* Clients come and go while the TPU keeps trying to power off. */
+static void tensor_test_pm_race(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_pm_race r[PM_RACE_THREADS] = {};
+	struct task_struct *task;
+	unsigned int round, i;
+
+	tensor_setup_power(test);
+	pm_runtime_set_autosuspend_delay(c->tpu.dev, 0);
+	for (round = 1; round <= PM_RACE_ROUNDS; round++) {
+		for (i = 0; i < PM_RACE_THREADS; i++) {
+			r[i].test = test;
+			init_completion(&r[i].done);
+			task = kthread_run(tensor_pm_race_fn, &r[i], "tpu-pm-race");
+			if (IS_ERR(task)) {
+				r[i].ret = PTR_ERR(task);
+				complete(&r[i].done);
+			}
+		}
+		for (i = 0; i < PM_RACE_THREADS; i++) {
+			wait_for_completion(&r[i].done);
+			KUNIT_EXPECT_EQ(test, r[i].ret, 0);
+		}
+		/* Idle between rounds, so each needs at least one start. */
+		pm_runtime_suspend(c->tpu.dev);
+		KUNIT_EXPECT_GE(test, fake.starts, round);
+		KUNIT_EXPECT_EQ(test, fake.starts, fake.unloads);
+		tensor_expect_off(test);
+	}
+	kunit_info(test, "%u starts, %u power-offs\n", fake.starts, fake_pm.offs);
+}
+
+/* KUnit static stubs are task-local: drive the actual worker body explicitly. */
+static void tensor_fake_recovery_queue(struct tensor_tpu *tpu)
+{
+}
+
+struct tensor_recovery_fixture {
+	struct tensor_ctx *ctx;
+	struct drm_gem_shmem_object resp_bo;
+	struct drm_tensor_tpu_response response;
+	struct drm_syncobj *sync;
+	struct iosys_map output;
+};
+
+static void tensor_recovery_prepare(struct kunit *test,
+				    struct tensor_recovery_fixture *f)
+{
+	struct tensor_test_ctx *c = test->priv;
+
+	kunit_activate_static_stub(test, tensor_recovery_queue, tensor_fake_recovery_queue);
+	tensor_setup_power(test);
+	f->ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, f->ctx);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(f->ctx), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_create(&f->sync, 0, NULL), 0);
+	iosys_map_set_vaddr(&f->output, &f->response);
+}
+
+static void tensor_recovery_timeout(struct kunit *test,
+				    struct tensor_recovery_fixture *f)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_ctx *idle;
+	struct dma_fence *fence;
+	u8 bytes[128] = { 1 };
+	size_t avail = gen_pool_avail(c->hw.iremap_pool);
+
+	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
+			bytes, sizeof(bytes), f->sync, &f->output, 0, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, c->hw.recovering);
+	KUNIT_EXPECT_FALSE(test, c->hw.dead);
+	KUNIT_EXPECT_EQ(test, f->response.status, -ETIMEDOUT);
+	fence = drm_syncobj_fence_get(f->sync);
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), -ETIMEDOUT);
+	dma_fence_put(fence);
+	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 0u);
+	KUNIT_EXPECT_EQ(test, fake_iommu.unmap_calls, 0u);
+	KUNIT_EXPECT_EQ(test, fake_count_cmd(GSA_TPU_SHUTDOWN), 0u);
+	KUNIT_EXPECT_EQ(test, gen_pool_avail(c->hw.iremap_pool),
+			avail - ALIGN(sizeof(bytes), TPU_POOL_GRANULE));
+	KUNIT_EXPECT_FALSE(test, c->hw.vii.enabled);
+	KUNIT_EXPECT_NOT_NULL(test, f->ctx->retained_cmd_vaddr);
+	/* Opening a file needs no TPU. */
+	idle = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, idle);
+	tensor_ctx_close(idle);
+}
+
+static void tensor_recovery_finish(struct tensor_recovery_fixture *f)
+{
+	bool quarantined = f->ctx->quarantined;
+
+	tensor_ctx_close(f->ctx);
+	/* Release the deliberate reboot-only pin in this fake-device test. */
+	if (quarantined)
+		tensor_ctx_put(f->ctx);
+	drm_syncobj_put(f->sync);
+}
+
+static void tensor_test_recovery_lost_reply(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	struct tensor_submit_worker *w;
+	struct drm_gem_shmem_object *data;
+	struct page **pages;
+	struct drm_tensor_tpu_response *peer_response;
+	struct drm_syncobj *sync;
+	struct dma_fence *fence;
+	struct tensor_ctx *innocent, *fresh;
+	struct task_struct *task;
+	u64 iova;
+	u32 seq;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	peer_response = kunit_kzalloc(test, sizeof(*peer_response), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, peer_response);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	tensor_recovery_prepare(test, f);
+	data = kunit_kzalloc(test, sizeof(*data), GFP_KERNEL);
+	pages = kunit_kzalloc(test, sizeof(*pages), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, pages);
+	pages[0] = virt_to_page(fake_mem);
+	data->pages = pages;
+	data->base.size = PAGE_SIZE;
+	data->base.dev = &c->tpu.drm;
+	kref_init(&data->base.refcount);
+	refcount_set(&data->pages_pin_count, 1);
+	kunit_activate_static_stub(test, tensor_window, fake_window);
+	mutex_lock(&f->ctx->lock);
+	KUNIT_EXPECT_EQ(test, tensor_map_bo(f->ctx, data, &iova), 0);
+	mutex_unlock(&f->ctx->lock);
+	innocent = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, innocent);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(innocent), 0);
+	KUNIT_ASSERT_EQ(test, drm_syncobj_create(&sync, 0, NULL), 0);
+	w->test = test;
+	w->ctx = innocent;
+	w->sync = sync;
+	w->resp_bo = &f->resp_bo;
+	iosys_map_set_vaddr(&w->output, peer_response);
+	w->timeout = msecs_to_jiffies(2000);
+	init_completion(&w->done);
+	task = kthread_run(tensor_submit_worker_fn, w, "tensor-reset-peer");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_TRUE(test, tensor_wait_for_pending(&c->hw.vii,
+			innocent->pasid, sync, &fence));
+	tensor_recovery_timeout(test, f);
+	KUNIT_EXPECT_EQ(test, fake_dma.maps, 1u);
+	KUNIT_EXPECT_EQ(test, fake_dma.unmaps, 0u);
+	KUNIT_EXPECT_EQ(test, refcount_read(&data->pages_pin_count), 2);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&w->done,
+			msecs_to_jiffies(3000)), 0ul);
+	KUNIT_EXPECT_EQ(test, w->ret, -EIO);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), -EIO);
+	dma_fence_put(fence);
+	KUNIT_EXPECT_EQ(test, READ_ONCE(innocent->reset_error), -EIO);
+	tensor_recovery_run(&c->tpu);
+	KUNIT_EXPECT_FALSE(test, c->hw.dead);
+	KUNIT_EXPECT_FALSE(test, c->hw.recovering);
+	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 2u);
+	KUNIT_EXPECT_EQ(test, fake_dma.unmaps, 1u);
+	KUNIT_EXPECT_EQ(test, refcount_read(&data->pages_pin_count), 1);
+	KUNIT_EXPECT_NULL(test, f->ctx->retained_cmd_vaddr);
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	KUNIT_EXPECT_FALSE(test, c->hw.fw_running);
+	KUNIT_EXPECT_FALSE(test, c->hw.power_held);
+	KUNIT_EXPECT_EQ(test, atomic_read(&c->tpu.dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(f->ctx), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(innocent), -EIO);
+	fresh = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fresh);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(fresh), 0);
+	w->ctx = fresh;
+	reinit_completion(&w->done);
+	task = kthread_run(tensor_submit_worker_fn, w, "tensor-reset-next");
+	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
+	KUNIT_ASSERT_TRUE(test, tensor_wait_for_pending(&c->hw.vii,
+			fresh->pasid, sync, &fence));
+	seq = c->hw.vii.pending[fresh->pasid]->seq;
+	tensor_deliver_vii_resp(&c->hw.vii, fresh->pasid, seq, 0, 42);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&w->done,
+			msecs_to_jiffies(3000)), 0ul);
+	KUNIT_EXPECT_EQ(test, w->ret, 0);
+	KUNIT_EXPECT_EQ(test, peer_response->payload[0], 42);
+	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), 1);
+	dma_fence_put(fence);
+	drm_syncobj_put(sync);
+	KUNIT_EXPECT_EQ(test, fake.starts, 2u);
+	tensor_ctx_close(fresh);
+	tensor_ctx_close(innocent);
+	tensor_recovery_finish(f);
+	/* Every reference came back, or the TPU would stay on for good. */
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+	tensor_expect_off(test);
+}
+
+static void tensor_recovery_failure(struct kunit *test, int shutdown_ret,
+				    int timeout_cmd, int state_after, int unload_ret)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	void *pool;
+	unsigned int log_len;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	tensor_recovery_timeout(test, f);
+	pool = c->hw.iremap_pool;
+	fake.shutdown_ret = shutdown_ret;
+	fake.state_after_shutdown = state_after;
+	fake.timeout_cmd = timeout_cmd;
+	fake.unload_ret = unload_ret;
+	tensor_recovery_run(&c->tpu);
+	KUNIT_EXPECT_TRUE(test, c->hw.dead);
+	KUNIT_EXPECT_TRUE(test, c->hw.shutdown_uncertain);
+	KUNIT_EXPECT_TRUE(test, f->ctx->quarantined);
+	KUNIT_EXPECT_TRUE(test, c->hw.power_held);
+	KUNIT_EXPECT_PTR_EQ(test, c->hw.iremap_pool, pool);
+	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 0u);
+	KUNIT_EXPECT_EQ(test, fake_iommu.unmap_calls, 0u);
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	KUNIT_EXPECT_EQ(test, fake.unloads, unload_ret ? 1u : 0u);
+	log_len = fake.log_len;
+	mutex_lock(&c->hw.lock);
+	KUNIT_EXPECT_EQ(test, tensor_shutdown_and_unload_locked(&c->tpu), -EIO);
+	KUNIT_EXPECT_EQ(test, tensor_gsa_start_locked(&c->tpu), -EIO);
+	mutex_unlock(&c->hw.lock);
+	KUNIT_EXPECT_EQ(test, fake.log_len, log_len);
+	tensor_expect_quarantined(test);
+	tensor_recovery_finish(f);
+}
+
+static void tensor_test_recovery_refused(struct kunit *test)
+{
+	tensor_recovery_failure(test, -EIO, -1, -1, 0);
+}
+
+static void tensor_test_recovery_gsa_timeout(struct kunit *test)
+{
+	tensor_recovery_failure(test, 0, GSA_TPU_SHUTDOWN, -1, 0);
+}
+
+static void tensor_test_recovery_unknown_state(struct kunit *test)
+{
+	/* Numeric zero is INACTIVE, not sufficient without GET_STATE proof. */
+	tensor_recovery_failure(test, GSA_TPU_STATE_LOADED, -1, 99, 0);
+}
+
+static void tensor_test_recovery_state_timeout(struct kunit *test)
+{
+	tensor_recovery_failure(test, 0, GSA_TPU_GET_STATE, -1, 0);
+}
+
+static void tensor_test_recovery_unload_timeout(struct kunit *test)
+{
+	tensor_recovery_failure(test, 0, -1, -1, -ETIMEDOUT);
+}
+
+/* Recovery works, but the next client's start ends in an unknown state. */
+static void tensor_test_recovery_restart_timeout(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	struct tensor_ctx *fresh;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	tensor_recovery_timeout(test, f);
+	tensor_recovery_run(&c->tpu);
+	KUNIT_ASSERT_FALSE(test, c->hw.dead);
+	fresh = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fresh);
+	fake.timeout_cmd = GSA_TPU_START;
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(fresh), -EIO);
+	KUNIT_EXPECT_FALSE(test, f->ctx->domain_attached);
+	tensor_ctx_close(fresh);
+	tensor_expect_quarantined(test);
+	tensor_recovery_finish(f);
+}
+
+static void tensor_test_recovery_limit(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	unsigned int i;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	for (i = 0; i < TENSOR_RESET_LIMIT; i++) {
+		struct tensor_ctx *next;
+		struct tensor_ctx *old = f->ctx;
+
+		/* The preparation-only retention assertions apply to the first reset. */
+		KUNIT_EXPECT_EQ(test, tensor_submit_vii(old, NULL, &f->resp_bo,
+			NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+		tensor_recovery_run(&c->tpu);
+		KUNIT_ASSERT_FALSE(test, c->hw.dead);
+		next = tensor_ctx_create(&c->tpu);
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, next);
+		KUNIT_ASSERT_EQ(test, tensor_ctx_activate(next), 0);
+		tensor_ctx_close(old);
+		f->ctx = next;
+	}
+	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
+		NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, c->hw.dead);
+	KUNIT_EXPECT_EQ(test, c->hw.reset_count, (unsigned int)TENSOR_RESET_LIMIT);
+	KUNIT_EXPECT_EQ(test, fake_count_cmd(GSA_TPU_SHUTDOWN), (unsigned int)TENSOR_RESET_LIMIT);
+	tensor_recovery_finish(f);
+}
+
+static void tensor_test_recovery_close(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	tensor_recovery_timeout(test, f);
+	tensor_ctx_get(f->ctx); /* inspection reference after file close */
+	tensor_ctx_close(f->ctx);
+	KUNIT_EXPECT_FALSE(test, f->ctx->in_list);
+	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 0u);
+	KUNIT_EXPECT_FALSE(test, f->ctx->quarantined);
+	tensor_recovery_run(&c->tpu);
+	KUNIT_EXPECT_FALSE(test, f->ctx->domain_attached);
+	KUNIT_EXPECT_EQ(test, kref_read(&f->ctx->refcount), 1u);
+	tensor_ctx_put(f->ctx);
+	drm_syncobj_put(f->sync);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+	tensor_expect_off(test);
+}
+
+static struct kunit *tensor_recovery_worker_test;
+
+static void tensor_recovery_test_work(struct work_struct *work)
+{
+	struct tensor_tpu *tpu = container_of(work, struct tensor_tpu, recovery_work);
+
+	current->kunit_test = tensor_recovery_worker_test;
+	tensor_recovery_run(tpu);
+	current->kunit_test = NULL;
+}
+
+static void tensor_recovery_real_queue(struct tensor_tpu *tpu)
+{
+	schedule_work(&tpu->recovery_work);
+}
+
+struct tensor_recovery_remove_worker {
+	struct tensor_tpu *tpu;
+	struct completion done;
+};
+
+static int tensor_recovery_remove_thread(void *data)
+{
+	struct tensor_recovery_remove_worker *w = data;
+
+	tensor_recovery_stop(w->tpu);
+	complete(&w->done);
+	return 0;
+}
+
+static void tensor_test_recovery_remove(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	struct tensor_recovery_remove_worker *w;
+	struct completion entered, proceed;
+	struct task_struct *task;
+	struct tensor_ctx *idle;
+	unsigned int i;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	w = kunit_kzalloc(test, sizeof(*w), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, w);
+	tensor_recovery_prepare(test, f);
+	idle = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, idle);
+	init_completion(&entered);
+	init_completion(&proceed);
+	fake.shutdown_entered = &entered;
+	fake.shutdown_continue = &proceed;
+	tensor_recovery_worker_test = test;
+	INIT_WORK(&c->tpu.recovery_work, tensor_recovery_test_work);
+	kunit_activate_static_stub(test, tensor_recovery_queue, tensor_recovery_real_queue);
+	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
+		NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&entered,
+			msecs_to_jiffies(3000)), 0ul);
+	/* Hold only ctx->lock so the worker cannot finish its detach phase. */
+	mutex_lock(&f->ctx->lock);
+	w->tpu = &c->tpu;
+	init_completion(&w->done);
+	task = kthread_run(tensor_recovery_remove_thread, w, "tensor-reset-remove");
+	if (IS_ERR(task)) {
+		mutex_unlock(&f->ctx->lock);
+		complete(&proceed);
+		flush_work(&c->tpu.recovery_work);
+		KUNIT_FAIL(test, "cannot start remove thread");
+		return;
+	}
+	complete(&proceed);
+	for (i = 0; i < 200 && !READ_ONCE(c->hw.removing); i++)
+		usleep_range(1000, 2000);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(c->hw.removing));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
+	mutex_unlock(&f->ctx->lock);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w->done,
+			msecs_to_jiffies(3000)), 0ul);
+	flush_work(&c->tpu.recovery_work);
+	fake.shutdown_entered = NULL;
+	fake.shutdown_continue = NULL;
+	KUNIT_EXPECT_TRUE(test, c->tpu.unplugging);
+	KUNIT_EXPECT_FALSE(test, c->hw.fw_running);
+	KUNIT_EXPECT_FALSE(test, c->hw.power_held);
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	KUNIT_EXPECT_EQ(test, fake_iommu.detach_calls, 1u);
+	KUNIT_EXPECT_EQ(test, PTR_ERR(tensor_ctx_create(&c->tpu)), -ENODEV);
+	/* A file opened before, first used after: it must not start the TPU. */
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(idle), -ENODEV);
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	tensor_ctx_close(idle);
+	tensor_ctx_fini_all(&c->tpu);
+	tensor_recovery_finish(f);
+}
+
+struct tensor_recovery_arrival {
+	struct kunit *test;
+	struct tensor_ctx *ctx;
+	struct completion done;
+	int ret;
+};
+
+static int tensor_recovery_arrival_fn(void *data)
+{
+	struct tensor_recovery_arrival *w = data;
+
+	current->kunit_test = w->test;
+	w->ret = tensor_ctx_activate(w->ctx);
+	current->kunit_test = NULL;
+	complete(&w->done);
+	return 0;
+}
+
+/* One client opened before the timeout, one during it: both wait, then work. */
+static void tensor_test_recovery_arrivals_wait(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_arrival w[2] = {};
+	struct tensor_recovery_fixture *f;
+	struct completion entered, proceed;
+	struct task_struct *task;
+	unsigned int i;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	w[0].ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, w[0].ctx);
+	init_completion(&entered);
+	init_completion(&proceed);
+	fake.shutdown_entered = &entered;
+	fake.shutdown_continue = &proceed;
+	tensor_recovery_worker_test = test;
+	INIT_WORK(&c->tpu.recovery_work, tensor_recovery_test_work);
+	kunit_activate_static_stub(test, tensor_recovery_queue, tensor_recovery_real_queue);
+	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo, NULL, 0,
+						f->sync, &f->output, 0, 0), -ETIMEDOUT);
+	w[1].ctx = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, w[1].ctx);
+	for (i = 0; i < 2; i++) {
+		w[i].test = test;
+		init_completion(&w[i].done);
+		task = kthread_run(tensor_recovery_arrival_fn, &w[i], "tensor-arrival");
+		if (IS_ERR(task)) {
+			w[i].ret = PTR_ERR(task);
+			complete(&w[i].done);
+		}
+	}
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&entered,
+							  msecs_to_jiffies(3000)), 0ul);
+	msleep(50);
+	KUNIT_EXPECT_FALSE(test, completion_done(&w[0].done));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w[1].done));
+	/* Firmware is off now, but old clients are still attached: no start yet. */
+	mutex_lock(&f->ctx->lock);
+	fake.shutdown_entered = NULL;
+	complete(&proceed);
+	msleep(50);
+	KUNIT_EXPECT_FALSE(test, completion_done(&w[0].done));
+	KUNIT_EXPECT_FALSE(test, completion_done(&w[1].done));
+	KUNIT_EXPECT_EQ(test, fake.starts, 1u);
+	mutex_unlock(&f->ctx->lock);
+	for (i = 0; i < 2; i++) {
+		wait_for_completion(&w[i].done);
+		KUNIT_EXPECT_EQ(test, w[i].ret, 0);
+		KUNIT_EXPECT_EQ(test, READ_ONCE(w[i].ctx->reset_error), 0);
+	}
+	KUNIT_EXPECT_EQ(test, fake.starts, 2u);
+	tensor_ctx_close(w[0].ctx);
+	tensor_ctx_close(w[1].ctx);
+	tensor_recovery_finish(f);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+	tensor_expect_off(test);
+}
+
+static void tensor_test_recovery_late_reply(struct kunit *test)
+{
+	struct tensor_test_ctx *c = test->priv;
+	struct tensor_recovery_fixture *f;
+	struct tensor_ctx *fresh;
+	struct tensor_vii_cmd cmd = {};
+	struct tensor_job job = {};
+	u32 old_seq, pasid;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	tensor_recovery_prepare(test, f);
+	pasid = f->ctx->pasid;
+	tensor_recovery_timeout(test, f);
+	old_seq = c->hw.vii.next_seq;
+	tensor_deliver_vii_resp(&c->hw.vii, pasid, old_seq, 0, 7);
+	KUNIT_EXPECT_NULL(test, c->hw.vii.pending[pasid]);
+	KUNIT_EXPECT_EQ(test, f->response.status, -ETIMEDOUT);
+	tensor_recovery_run(&c->tpu);
+	fresh = tensor_ctx_create(&c->tpu);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fresh);
+	KUNIT_ASSERT_EQ(test, tensor_ctx_activate(fresh), 0);
+	KUNIT_ASSERT_EQ(test, tensor_vii_publish(&c->hw.vii, fresh->pasid, &cmd, &job), 0);
+	KUNIT_EXPECT_GT(test, job.seq, old_seq);
+	tensor_deliver_vii_resp(&c->hw.vii, fresh->pasid, old_seq, 0, 8);
+	KUNIT_EXPECT_FALSE(test, completion_done(&job.done));
+	tensor_deliver_vii_resp(&c->hw.vii, fresh->pasid, job.seq, 0, 9);
+	KUNIT_EXPECT_EQ(test, tensor_vii_wait(fresh, &job, 0), 0);
+	mutex_unlock(&fresh->lock);
+	KUNIT_EXPECT_EQ(test, job.response.payload[0], 9);
+	tensor_ctx_close(fresh);
+	tensor_recovery_finish(f);
+	KUNIT_EXPECT_EQ(test, pm_runtime_suspend(c->tpu.dev), 0);
+	tensor_expect_off(test);
+}
+
 static struct kunit_case tensor_test_cases[] = {
+	KUNIT_CASE(tensor_test_recovery_lost_reply),
+	KUNIT_CASE(tensor_test_recovery_refused),
+	KUNIT_CASE(tensor_test_recovery_gsa_timeout),
+	KUNIT_CASE(tensor_test_recovery_unknown_state),
+	KUNIT_CASE(tensor_test_recovery_state_timeout),
+	KUNIT_CASE(tensor_test_recovery_unload_timeout),
+	KUNIT_CASE(tensor_test_recovery_restart_timeout),
+	KUNIT_CASE(tensor_test_recovery_limit),
+	KUNIT_CASE(tensor_test_recovery_close),
+	KUNIT_CASE(tensor_test_recovery_remove),
+	KUNIT_CASE(tensor_test_recovery_arrivals_wait),
+	KUNIT_CASE(tensor_test_recovery_late_reply),
+
 	KUNIT_CASE(tensor_test_header),
 	KUNIT_CASE(tensor_test_fw_iova_reservation),
 	KUNIT_CASE(tensor_test_load_normal),
@@ -2966,6 +4123,16 @@ static struct kunit_case tensor_test_cases[] = {
 	KUNIT_CASE(tensor_test_vmbox_release_failure_quarantines),
 	KUNIT_CASE(tensor_test_vmbox_close_after_dead),
 	KUNIT_CASE(tensor_test_vmbox_unbind_with_open_file),
+	KUNIT_CASE(tensor_test_pm_first_use_to_idle),
+	KUNIT_CASE(tensor_test_pm_autosuspend),
+	KUNIT_CASE(tensor_test_pm_start_fails),
+	KUNIT_CASE(tensor_test_pm_start_timeout),
+	KUNIT_CASE(tensor_test_pm_stop_refused),
+	KUNIT_CASE(tensor_test_pm_client_quarantined),
+	KUNIT_CASE(tensor_test_pm_system_sleep),
+	KUNIT_CASE(tensor_test_pm_unbind),
+	KUNIT_CASE(tensor_test_pm_unbind_refused),
+	KUNIT_CASE(tensor_test_pm_race),
 	{}
 };
 

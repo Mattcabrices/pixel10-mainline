@@ -24,7 +24,11 @@ struct drm_tensor_tpu_mmap_offset {
 #define DRM_IOCTL_TENSOR_TPU_MMAP_OFFSET \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_TENSOR_TPU_MMAP_OFFSET, struct drm_tensor_tpu_mmap_offset)
 
-/* Whole native shmem object. Set size to sizeof, clear flags and reserved. */
+/*
+ * Whole native shmem object. Set size to sizeof, clear flags and reserved.
+ * A client's first call starts the TPU if it is not running, and waits for it.
+ * ENODEV: it could not be started. EIO: it failed, possibly until reboot.
+ */
 struct drm_tensor_tpu_map_bo {
 	__u32 size;
 	__u32 flags;

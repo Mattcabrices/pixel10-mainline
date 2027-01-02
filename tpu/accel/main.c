@@ -143,24 +143,21 @@ static int tensor_probe(struct platform_device *pdev)
 	tensor_tpu_ctx_init(tpu);
 	platform_set_drvdata(pdev, tpu);
 	ret = tensor_tpu_hw_init(tpu);
-	if (tensor_tpu_quarantined(tpu))
-		return 0; /* Keep the domain attached without exposing a DRM node. */
 	if (ret)
 		return dev_err_probe(dev, ret, "TPU initialization failed\n");
 
 	ret = drm_dev_register(&tpu->drm, 0);
-	if (ret) {
+	if (ret)
 		tensor_tpu_hw_fini(tpu);
-		return tensor_tpu_quarantined(tpu) ? 0 : ret;
-	}
 
-	return 0;
+	return ret;
 }
 
 static void tensor_remove(struct platform_device *pdev)
 {
 	struct tensor_tpu *tpu = platform_get_drvdata(pdev);
 
+	tensor_recovery_stop(tpu);
 	drm_dev_unplug(&tpu->drm);
 	tensor_ctx_fini_all(tpu);
 	tensor_tpu_hw_fini(tpu);
@@ -179,6 +176,7 @@ static struct platform_driver tensor_platform_driver = {
 		.name = "tensor-tpu",
 		.suppress_bind_attrs = true,
 		.of_match_table = tensor_of_match,
+		.pm = pm_ptr(&tensor_tpu_pm_ops),
 	},
 };
 module_platform_driver(tensor_platform_driver);

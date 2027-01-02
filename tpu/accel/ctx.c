@@ -3,7 +3,9 @@
  * Per-file client context lifecycle, VCID allocation, and per-client
  * PASID IOMMU domain management for the Google Tensor G5 (Laguna) TPU driver.
  *
- * Lock order: ctx->lock -> hw->lock -> tpu->ctx_lock.
+ * Lock order: ctx->lock -> runtime PM -> hw->lock -> tpu->ctx_lock.
+ * The runtime suspend callback takes hw->lock, so tensor_tpu_pm_get() must
+ * not be called with it held.
  * tpu->ctx_lock is a leaf lock protecting only ctx_list, vcid/pasid bitmaps,
  * and unplugging.
  */
@@ -113,6 +115,7 @@ void tensor_tpu_ctx_init(struct tensor_tpu *tpu)
 	/* PASID 0 is permanently reserved for the default firmware domain. */
 	__set_bit(0, tpu->pasid_bitmap);
 	tpu->unplugging = false;
+	tensor_recovery_init(tpu);
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_tpu_ctx_init);
 
@@ -143,12 +146,15 @@ static void tensor_pasid_free(struct tensor_tpu *tpu, u32 pasid)
 	mutex_unlock(&tpu->ctx_lock);
 }
 
-static void tensor_unmap_shared_range(struct iommu_domain *domain,
-				      const struct tensor_shared_map *maps,
-				      u32 count)
+static int tensor_unmap_shared_range(struct iommu_domain *domain,
+				     const struct tensor_shared_map *maps,
+				     u32 count)
 {
 	while (count--)
-		tensor_iommu_unmap(domain, maps[count].daddr, maps[count].size);
+		if (tensor_iommu_unmap(domain, maps[count].daddr,
+				       maps[count].size) != maps[count].size)
+			return -EIO;
+	return 0;
 }
 
 void tensor_ctx_quarantine_locked(struct tensor_ctx *ctx)
@@ -183,8 +189,12 @@ static void tensor_ctx_detach_domain_hw_locked(struct tensor_ctx *ctx)
 		tensor_ctx_quarantine_locked(ctx);
 		return;
 	}
-	tensor_unmap_shared_range(ctx->domain, hw->shared_maps,
-				  ctx->num_shared_mapped);
+	if (tensor_unmap_shared_range(ctx->domain, hw->shared_maps,
+				      ctx->num_shared_mapped)) {
+		tensor_tpu_mark_dead_locked(tpu, "Incomplete shared unmap");
+		tensor_ctx_quarantine_locked(ctx);
+		return;
+	}
 	tensor_iommu_domain_free(ctx->domain);
 	tensor_pasid_free(tpu, ctx->pasid);
 
@@ -200,6 +210,7 @@ static void tensor_ctx_teardown_domain_locked(struct tensor_ctx *ctx)
 {
 	struct tensor_tpu *tpu = ctx->tpu;
 	struct tensor_tpu_hw *hw = tpu->hw;
+	bool put_power = false;
 	int ret;
 
 	lockdep_assert_held(&ctx->lock);
@@ -216,6 +227,11 @@ static void tensor_ctx_teardown_domain_locked(struct tensor_ctx *ctx)
 	}
 
 	mutex_lock(&hw->lock);
+	if (hw->recovering) {
+		/* Recovery owns a reference and will detach or quarantine us. */
+		mutex_unlock(&hw->lock);
+		return;
+	}
 	if (hw->dead || hw->shutdown_uncertain) {
 		tensor_ctx_quarantine_locked(ctx);
 		mutex_unlock(&hw->lock);
@@ -257,11 +273,37 @@ static void tensor_ctx_teardown_domain_locked(struct tensor_ctx *ctx)
 		}
 		__clear_bit(ctx->pasid, &hw->enabled_pasids);
 		ctx->vmbox_active = false;
+		put_power = true;
 		/* The shared response ring belongs to the IRQ consumer. */
 	}
 
 	tensor_ctx_detach_domain_hw_locked(ctx);
 	mutex_unlock(&hw->lock);
+	if (put_power)
+		tensor_tpu_pm_put(tpu);
+}
+
+/*
+ * Called only after GSA confirmed INACTIVE, before shared mappings change.
+ * The firmware state this context held is gone, so give its PM reference back.
+ */
+void tensor_ctx_reset_locked(struct tensor_ctx *ctx)
+{
+	lockdep_assert_held(&ctx->lock);
+	lockdep_assert_held(&ctx->tpu->hw->lock);
+
+	if (ctx->vmbox_active) {
+		ctx->vmbox_active = false;
+		tensor_tpu_pm_put(ctx->tpu);
+	}
+	if (ctx->retained_cmd_vaddr) {
+		tensor_iremap_free(ctx->tpu->hw, ctx->retained_cmd_vaddr,
+				   ctx->retained_cmd_size);
+		ctx->retained_cmd_vaddr = NULL;
+		ctx->retained_cmd_size = 0;
+	}
+	tensor_buffers_to_cpu(ctx);
+	tensor_ctx_detach_domain_hw_locked(ctx);
 }
 
 static int tensor_ctx_attach_domain_hw_locked(struct tensor_ctx *ctx)
@@ -277,7 +319,7 @@ static int tensor_ctx_attach_domain_hw_locked(struct tensor_ctx *ctx)
 
 	if (ctx->domain_attached)
 		return 0;
-	if (hw->dead || hw->shutdown_uncertain)
+	if (hw->dead || hw->shutdown_uncertain || hw->recovering || hw->removing)
 		return -EIO;
 	if (!hw->fw_running)
 		return -ENODEV;
@@ -348,6 +390,10 @@ int tensor_ctx_ensure_domain(struct tensor_ctx *ctx)
 	hw = tpu->hw;
 
 	mutex_lock(&ctx->lock);
+	if (READ_ONCE(ctx->reset_error)) {
+		ret = READ_ONCE(ctx->reset_error);
+		goto out_ctx;
+	}
 	if (ctx->closing) {
 		ret = -ENODEV;
 		goto out_ctx;
@@ -374,6 +420,11 @@ out_ctx:
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_ctx_ensure_domain);
 
+/*
+ * Give the client a VMBOX, starting the TPU if it is not running. Firmware
+ * keeps client state from here until the VMBOX is released, and loses it at
+ * shutdown, so an active context holds the TPU up even while it is idle.
+ */
 int tensor_ctx_activate(struct tensor_ctx *ctx)
 {
 	struct tensor_tpu *tpu;
@@ -386,7 +437,12 @@ int tensor_ctx_activate(struct tensor_ctx *ctx)
 	tpu = ctx->tpu;
 	hw = tpu->hw;
 
+again:
 	mutex_lock(&ctx->lock);
+	if (READ_ONCE(ctx->reset_error)) {
+		ret = READ_ONCE(ctx->reset_error);
+		goto out_ctx;
+	}
 	if (ctx->closing) {
 		ret = -ENODEV;
 		goto out_ctx;
@@ -408,14 +464,22 @@ int tensor_ctx_activate(struct tensor_ctx *ctx)
 		goto out_ctx;
 	}
 
+	ret = tensor_tpu_pm_get(tpu);
+	if (ret)
+		goto out_ctx;
+
 	mutex_lock(&hw->lock);
+	if (hw->recovering) {
+		ret = -EAGAIN;
+		goto out_hw;
+	}
 	if (!ctx->domain_attached) {
 		ret = tensor_ctx_attach_domain_hw_locked(ctx);
 		if (ret)
 			goto out_hw;
 		attached_here = true;
 	} else {
-		if (hw->dead || hw->shutdown_uncertain) {
+		if (hw->dead || hw->shutdown_uncertain || hw->recovering || hw->removing) {
 			ret = -EIO;
 			goto out_hw;
 		}
@@ -470,8 +534,14 @@ err_unwind_domain:
 		tensor_ctx_detach_domain_hw_locked(ctx);
 out_hw:
 	mutex_unlock(&hw->lock);
+	tensor_tpu_pm_put(tpu);
 out_ctx:
 	mutex_unlock(&ctx->lock);
+	if (ret == -EAGAIN) {
+		/* At most TENSOR_RESET_LIMIT times in the life of the device. */
+		tensor_recovery_wait(tpu);
+		goto again;
+	}
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_ctx_activate);
@@ -521,6 +591,8 @@ struct tensor_ctx *tensor_ctx_create(struct tensor_tpu *tpu)
 	mutex_init(&ctx->lock);
 	INIT_LIST_HEAD(&ctx->node);
 	INIT_LIST_HEAD(&ctx->mappings);
+	init_completion(&ctx->idle);
+	complete_all(&ctx->idle);
 	ctx->fence_context = dma_fence_context_alloc(1);
 	ctx->vcid = -1;
 

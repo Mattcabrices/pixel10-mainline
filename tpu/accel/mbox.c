@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/module.h>
 #include <linux/string.h>
 
 #include <kunit/visibility.h>
@@ -45,6 +46,13 @@
 #define TPU_KCI_TIMEOUT_MS		2000
 #define TPU_CIRC_IDX_MASK		(TPU_CIRC_QUEUE_WRAP_BIT - 1)
 #define TPU_CIRC_FULL_MASK		(TPU_CIRC_QUEUE_WRAP_BIT | TPU_CIRC_IDX_MASK)
+
+#if IS_ENABLED(CONFIG_FAULT_INJECTION)
+static unsigned int drop_next_vii_reply;
+module_param(drop_next_vii_reply, uint, 0600);
+MODULE_PARM_DESC(drop_next_vii_reply,
+		 "Test only: consume one matched VII reply without completing it");
+#endif
 
 static u32 circ_inc(u32 idx, u32 size)
 {
@@ -118,8 +126,11 @@ void tensor_mbox_teardown(struct tensor_tpu_mbox *mb, bool write_csr)
 	unsigned long flags;
 
 	spin_lock_irqsave(&mb->lock, flags);
-	if (write_csr && mb->base)
+	if (write_csr && mb->base) {
 		writel(0, mb->base + MBOX_CTX_ENABLE);
+		/* A late doorbell would look like a live TPU at the next start. */
+		writel(1, mb->base + MBOX_RESP_DB_CLR);
+	}
 	mb->cmd_vaddr = NULL;
 	mb->cmd_daddr = 0;
 	mb->resp_vaddr = NULL;
@@ -149,6 +160,11 @@ int tensor_mbox_program(struct tensor_tpu_mbox *mb, void *cmd_vaddr,
 	mb->resp_daddr = resp_daddr;
 	mb->cmd_tail = 0;
 	mb->resp_head = 0;
+	/*
+	 * The rings are new and the firmware is not running yet. Sequence
+	 * numbers carry on: a reply to an old command never matches a new one.
+	 */
+	mb->protocol_error = false;
 
 	writel(0, mb->base + MBOX_CTX_ENABLE);
 	writel(lower_32_bits(cmd_daddr), mb->base + MBOX_CTX_CMD_ADDR_LO);
@@ -286,17 +302,29 @@ VISIBLE_IF_KUNIT irqreturn_t tensor_vii_irq_handler(int irq, void *data)
 
 	while (consumed < count) {
 		struct tensor_vii_resp *ring = mb->resp_vaddr;
-		struct tensor_vii_resp *resp = &ring[mb->resp_head & TPU_CIRC_IDX_MASK];
-		u32 pasid = le32_to_cpu(resp->client_id) & U16_MAX;
+		struct tensor_vii_resp resp;
 		struct tensor_job *job = NULL;
+		u32 pasid;
 
+		/* Firmware can still write the slot: check and use one copy. */
+		memcpy(&resp, &ring[mb->resp_head & TPU_CIRC_IDX_MASK], sizeof(resp));
+		pasid = le32_to_cpu(resp.client_id) & U16_MAX;
 		if (pasid && pasid <= TPU_PASID_MAX)
 			job = mb->pending[pasid];
-		if (job && job->seq == le32_to_cpu(resp->seq)) {
-			job->response = *resp;
+		if (job && job->seq == le32_to_cpu(resp.seq)) {
+#if IS_ENABLED(CONFIG_FAULT_INJECTION)
+			if (xchg(&drop_next_vii_reply, 0)) {
+				dev_info(mb->dev, "Test: dropped one VII reply\n");
+				goto consumed_reply;
+			}
+#endif
+			job->response = resp;
 			mb->pending[pasid] = NULL;
 			complete(&job->done);
 		}
+#if IS_ENABLED(CONFIG_FAULT_INJECTION)
+consumed_reply:
+#endif
 		mb->resp_head = circ_inc(mb->resp_head, mb->queue_size);
 		consumed++;
 	}
@@ -349,6 +377,7 @@ int tensor_vii_publish(struct tensor_tpu_mbox *mb, u32 pasid,
 	}
 
 	init_completion(&job->done);
+	job->error = 0;
 	job->seq = ++mb->next_seq;
 	cmd->seq = cpu_to_le32(job->seq);
 	cmd->client_id = cpu_to_le32(pasid);
@@ -363,6 +392,36 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_vii_publish);
+
+/* Stop host activity, retaining every DMA-visible address until GSA proof. */
+void tensor_mbox_quiesce(struct tensor_tpu_mbox *mb, bool write_csr)
+{
+	unsigned long flags;
+	unsigned int pasid;
+
+	spin_lock_irqsave(&mb->lock, flags);
+	mb->enabled = false;
+	if (write_csr) {
+		writel(0, mb->base + MBOX_CTX_RESP_DB_EN);
+		writel(0, mb->base + MBOX_CTX_CMD_DB_EN);
+		writel(0, mb->base + MBOX_CTX_ENABLE);
+		readl(mb->base + MBOX_CTX_ENABLE);
+	}
+	for (pasid = TPU_PASID_MIN; pasid <= TPU_PASID_MAX; pasid++) {
+		struct tensor_job *job = mb->pending[pasid];
+
+		if (!job)
+			continue;
+		mb->pending[pasid] = NULL;
+		job->error = -EIO;
+		complete(&job->done);
+	}
+	if (mb->inflight) {
+		mb->inflight = false;
+		complete(&mb->resp_done);
+	}
+	spin_unlock_irqrestore(&mb->lock, flags);
+}
 
 /* Callers must serialize enable/disable IRQ under hw->lock. */
 int tensor_kci_enable_irq(struct tensor_tpu_mbox *mb)

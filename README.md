@@ -39,7 +39,7 @@ written by AI.
 | omamobile's interface | **Runs from a separate Arch Linux system, started by hand:** home screen, touch keyboard, Chromium, Wi-Fi menu and brightness slider. No sound, no Bluetooth while it runs, and the lock screen is not finished. See `arch/` |
 | Modem, sound, sleep | **Not working** |
 | TPU | **Runs a small model in tests:** Qwen2.5 1.5B, 8-bit, 201.5 tokens/s reading and 8.4 writing at 50 °C. The driver port is in `tpu/`. Read its safety rules first |
-| TPU, new driver | A smaller driver in the kernel's own style: 40 million answers in 30 seconds, 0 wrong, and it survives programs killed mid-job. See `tpu/accel/` |
+| TPU, new driver | A smaller driver in the kernel's own style: 40 million answers in 30 seconds, 0 wrong. It starts the TPU when a program needs it (16 to 21 ms), switches it off 2 seconds after the last one closes, and recovers from a lost reply. Loaded by hand for tests. See `tpu/accel/` |
 | Cameras | **Not working, not powered.** A draft sensor driver passes tests with pretend hardware only. See `camera/` |
 | USB | Works from start, and comes back after unplugging: 3 of 3 tries, one with the plug flipped. See `usb/replug/` |
 

@@ -1,0 +1,38 @@
+diff -Nur a/drivers/accel/tensor-tpu/hw.c b/drivers/accel/tensor-tpu/hw.c
+--- a/drivers/accel/tensor-tpu/hw.c
++++ b/drivers/accel/tensor-tpu/hw.c
+@@ -1328,7 +1328,7 @@
+ 			return -ENOMEM;
+ 	}
+ 
+-	hw->gsa = tensor_supplier(dev, "gsa-device", 0);
++	hw->gsa = tensor_supplier(dev, "google,gsa", 0);
+ 	if (IS_ERR(hw->gsa))
+ 		return PTR_ERR(hw->gsa);
+ 
+diff -Nur a/drivers/accel/tensor-tpu/mem.c b/drivers/accel/tensor-tpu/mem.c
+--- a/drivers/accel/tensor-tpu/mem.c
++++ b/drivers/accel/tensor-tpu/mem.c
+@@ -101,17 +101,17 @@
+ 
+ VISIBLE_IF_KUNIT int tensor_window(struct device *dev, u64 *start, u64 *end)
+ {
+-	u32 cells[3];
++	u64 window[2];
+ 	u64 size;
+ 	int ret;
+ 
+ 	KUNIT_STATIC_STUB_REDIRECT(tensor_window, dev, start, end);
+-	ret = of_property_read_u32_array(dev->of_node, "gcip-dma-window",
+-					 cells, ARRAY_SIZE(cells));
++	ret = of_property_read_u64_array(dev->of_node, "google,dma-window",
++					 window, ARRAY_SIZE(window));
+ 	if (ret)
+ 		return ret;
+-	*start = cells[0];
+-	size = ((u64)cells[1] << 32) | cells[2];
++	*start = window[0];
++	size = window[1];
+ 	if (*start < SZ_256M + SZ_128M || !PAGE_ALIGNED(*start) ||
+ 	    check_add_overflow(*start, size, end))
+ 		return -EINVAL;

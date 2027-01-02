@@ -6,6 +6,7 @@
 #ifndef TENSOR_TPU_INTERNAL_H
 #define TENSOR_TPU_INTERNAL_H
 
+#include <linux/gsa/gsa_tpu.h>
 #include <linux/types.h>
 
 #include <linux/bits.h>
@@ -190,6 +191,9 @@ struct tensor_tpu_hw {
 	bool shutdown_uncertain;
 	void __iomem *smmu_base;
 	bool dead;
+	bool recovering;
+	bool removing;
+	unsigned int reset_count; /* lifetime limit: never replenished */
 	struct tensor_fw_info fw_info;
 };
 
@@ -216,12 +220,23 @@ int tensor_vii_wait(struct tensor_ctx *ctx, struct tensor_job *job, long timeout
 struct dma_fence *tensor_fence_create(struct tensor_ctx *ctx);
 int tensor_tpu_smmu_translating(struct tensor_tpu *tpu);
 void tensor_tpu_mark_dead_locked(struct tensor_tpu *tpu, const char *why);
+void tensor_mbox_quiesce(struct tensor_tpu_mbox *mb, bool write_csr);
+#define TENSOR_RESET_LIMIT 3
+void tensor_recovery_init(struct tensor_tpu *tpu);
+void tensor_recovery_stop(struct tensor_tpu *tpu);
+void tensor_recover_locked(struct tensor_ctx *guilty);
+void tensor_recovery_run(struct tensor_tpu *tpu);
+void tensor_recovery_queue(struct tensor_tpu *tpu);
+void tensor_recovery_wait(struct tensor_tpu *tpu);
+void tensor_ctx_reset_locked(struct tensor_ctx *ctx);
+int tensor_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd);
+int tensor_gsa_unload(struct device *gsa);
+int tensor_shutdown_and_unload_locked(struct tensor_tpu *tpu);
 int tensor_iremap_alloc(struct tensor_tpu_hw *hw, size_t size,
 			void **vaddr, dma_addr_t *daddr);
 void tensor_iremap_free(struct tensor_tpu_hw *hw, void *vaddr, size_t size);
 
 #if IS_ENABLED(CONFIG_KUNIT)
-#include <linux/gsa/gsa_tpu.h>
 
 struct firmware;
 struct drm_syncobj;
@@ -237,11 +252,9 @@ irqreturn_t tensor_vii_irq_handler(int irq, void *data);
 void *tensor_header_alloc(struct device *gsa, size_t size, dma_addr_t *addr);
 void tensor_header_free(struct device *gsa, size_t size, void *header, dma_addr_t addr);
 void tensor_pin_module(void);
-int tensor_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd);
 int tensor_gsa_load(struct device *gsa, dma_addr_t meta, phys_addr_t body);
 int tensor_gsa_load_pq(struct device *gsa, dma_addr_t meta, phys_addr_t body,
 		       size_t len);
-int tensor_gsa_unload(struct device *gsa);
 void *tensor_memremap(phys_addr_t paddr, size_t size, unsigned long flags);
 void tensor_memunmap(void *vaddr);
 const struct tensor_image_config *
@@ -250,10 +263,15 @@ int tensor_check_fw_iovas(const struct tensor_fw_layout *lay,
 			  const struct list_head *regions);
 int tensor_gsa_load_image(struct tensor_tpu *tpu, const struct firmware *fw,
 			  const struct tensor_fw_layout *lay);
-int tensor_shutdown_and_unload_locked(struct tensor_tpu *tpu);
 void tensor_teardown_shared(struct tensor_tpu_hw *hw, bool write_csr);
 int circ_count(u32 head, u32 tail, u32 size);
 int tensor_gsa_start_locked(struct tensor_tpu *tpu);
+int tensor_get_firmware(struct tensor_tpu *tpu, const struct firmware **fw,
+			struct tensor_fw_layout *lay);
+int tensor_check_domain(struct device *dev, struct device *smmu);
+int tensor_install_image_mappings(struct tensor_tpu *tpu,
+				  const struct tensor_image_config *cfg);
+int tensor_fw_handshake(struct tensor_tpu_hw *hw);
 int tensor_setup_shared_and_queues(struct tensor_tpu *tpu,
 				   const struct tensor_fw_layout *lay);
 int tensor_mbox_program(struct tensor_tpu_mbox *mb, void *cmd_vaddr,

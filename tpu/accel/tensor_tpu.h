@@ -8,8 +8,10 @@
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_device.h>
 #include <drm/drm_file.h>
@@ -120,6 +122,7 @@ struct tensor_job {
 	struct completion done;
 	struct tensor_vii_resp response;
 	u32 seq;
+	int error; /* protected by the VII mailbox lock */
 };
 
 struct tensor_tpu_mbox {
@@ -171,7 +174,11 @@ struct tensor_ctx {
 	struct iommu_attach_handle attach_handle;
 	u32 num_shared_mapped;
 	bool domain_attached;
-	bool vmbox_active;
+	bool vmbox_active;	/* holds a tensor_tpu_pm_get() reference */
+	struct completion idle;
+	int reset_error; /* READ/WRITE_ONCE; permanent until close */
+	void *retained_cmd_vaddr;
+	size_t retained_cmd_size;
 	bool job_inflight;
 	bool submitted;
 	bool vmbox_opened_once;
@@ -194,6 +201,9 @@ struct tensor_tpu {
 	DECLARE_BITMAP(vcid_bitmap, TPU_MAX_VCIDS);
 	DECLARE_BITMAP(pasid_bitmap, TPU_PASID_MAX + 1);
 	bool unplugging;
+	struct work_struct recovery_work;
+	struct tensor_ctx *reset_ctxs[TPU_MAX_VCIDS];
+	unsigned int num_reset_ctxs;
 };
 
 void tensor_tpu_ctx_init(struct tensor_tpu *tpu);
@@ -207,7 +217,9 @@ int tensor_ctx_activate(struct tensor_ctx *ctx);
 
 int tensor_tpu_hw_init(struct tensor_tpu *tpu);
 void tensor_tpu_hw_fini(struct tensor_tpu *tpu);
-bool tensor_tpu_quarantined(struct tensor_tpu *tpu);
+int tensor_tpu_pm_get(struct tensor_tpu *tpu);
+void tensor_tpu_pm_put(struct tensor_tpu *tpu);
+extern const struct dev_pm_ops tensor_tpu_pm_ops;
 
 int tensor_ioctl_submit_v2(struct drm_device *drm, void *data, struct drm_file *file);
 int tensor_ioctl_mmap_offset(struct drm_device *drm, void *data,

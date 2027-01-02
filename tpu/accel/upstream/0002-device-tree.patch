@@ -1,0 +1,81 @@
+--- a/arch/arm64/boot/dts/exynos/google/lga.dtsi
++++ b/arch/arm64/boot/dts/exynos/google/lga.dtsi
+@@ -2650,13 +2650,11 @@
+ 				iommu-addresses = <&edgetpu 0x0 0x18000000>;
+ 			};
+ 
+-			edgetpu: buenos@500000 {
++			edgetpu: tpu@500000 {
+ 				compatible = "google,edgetpu-laguna";
+ 				reg = <0x500000 0x541000>, <0x9000 0xb2e4>;
+ 				reg-names = "top", "lpcm";
+-				#dma-address-cells = <1>;
+-				#dma-size-cells = <2>;
+-				gcip-dma-window = <0x84000000 0xf 0x7bf00000>;
++				google,dma-window = /bits/ 64 <0x84000000 0xf7bf00000>;
+ 				pasid-num-bits = <4>;
+ 				iommus = <&tpu_smmu 0x00>, <&tpu_smmu 0x10>, <&tpu_smmu 0x20>,
+ 					 <&tpu_smmu 0x30>, <&tpu_smmu 0x40>, <&tpu_smmu 0x50>,
+@@ -2678,39 +2676,17 @@
+ 					     <GIC_SPI 182 IRQ_TYPE_LEVEL_HIGH 0>,
+ 					     <GIC_SPI 214 IRQ_TYPE_LEVEL_HIGH 0>,
+ 					     <GIC_SPI 215 IRQ_TYPE_LEVEL_HIGH 0>;
+-				interrupt-names = "mbox_0", "mbox_1", "mbox_2", "mbox_3",
+-						  "mbox_4", "mbox_5", "mbox_6", "mbox_7",
+-						  "mbox_8", "mbox_9", "mbox_10", "mbox_11",
+-						  "mbox_12", "mbox_13", "wdt_0", "wdt_1";
++				interrupt-names = "mbox-0", "mbox-1", "mbox-2", "mbox-3",
++						  "mbox-4", "mbox-5", "mbox-6", "mbox-7",
++						  "mbox-8", "mbox-9", "mbox-10", "mbox-11",
++						  "mbox-12", "mbox-13", "wdt-0", "wdt-1";
+ 				power-domains = <&sswrp_tpu_pd>;
+-				memory-region = <&tpu_fw_reserved &tpu_iovas_resv>;
++				memory-region = <&tpu_fw_reserved>, <&tpu_iovas_resv>;
+ 				memory-region-names = "firmware", "iova";
+-				gsa-device = <&gsa>;
+-				iif-device = <&iif>;
+-				use-kernel-vii;
+-				/* kHz, mW */
+-				gcip-dvfs-table-size = <16 2>;
+-				gcip-dvfs-table = <1286400 7964>,
+-						  <1209600 6911>,
+-						  <1113600 5604>,
+-						  <1036800 4914>,
+-						  <960000 4257>,
+-						  <883200 3724>,
+-						  <825600 3303>,
+-						  <768000 3038>,
+-						  <691200 2627>,
+-						  <595200 2154>,
+-						  <480000 1678>,
+-						  <403200 1323>,
+-						  <288000 897>,
+-						  <192000 613>,
+-						  <134400 471>,
+-						  <38400 213>;
++				google,gsa = <&gsa>;
++				google,iif = <&iif>;
++				#cooling-cells = <2>;
+ 				status = "disabled";
+-
+-				tpu_cooling: tpu-cooling {
+-					#cooling-cells = <2>;
+-				};
+ 			};
+ 		};
+ 
+@@ -3479,12 +3455,12 @@
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&tpu_trip0>;
+-					cooling-device = <&tpu_cooling 1 12>;
++					cooling-device = <&edgetpu 1 12>;
+ 				};
+ 
+ 				map1 {
+ 					trip = <&tpu_trip1>;
+-					cooling-device = <&tpu_cooling THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++					cooling-device = <&edgetpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};

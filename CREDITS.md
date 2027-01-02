@@ -75,7 +75,8 @@ who made the decisions, approved each phone test and handled the phone.
 - **Qwen** (35B, running on the phone): wrote `ai/pulse/pulse.c`. Claude wrote the task and checked the result.
 - **TPU driver**: ported to this kernel and reviewed with AI. **Codex** added the GSA calls and most of the later fixes.
   Claude wrote the device tree nodes and test modules, fixed a deadlock, built it all and ran the phone tests.
-- **New TPU driver** (`tpu/accel/`): written by **Gemini**, **Grok** and **Codex**. Claude fixed how it handles interrupted programs and tested that version on the phone.
+- **New TPU driver** (`tpu/accel/`): written by **Gemini**, **Grok** and **Codex**. Claude fixed how it handles interrupted programs. **Codex** wrote the recovery after a
+  timeout, **Claude** the start on first use and the idle power-off, and **Gemini** the proposed device names. Claude merged and corrected these and tested the driver on the phone.
 - **Camera**: **Gemini** wrote the sensor driver and its tests; Claude repaired both, built them and ran them. **Codex** studied how the cameras are powered.
 - **USB replug** (`usb/replug/`): **Codex** wrote the patches. Claude found why they were not enough, added the data switch and the start-up fix, and tested them on the phone.
 - **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first. For the
@@ -90,6 +91,6 @@ because they have not been through the human review that line stands for.
 - Kernel patches and kernel modules: GPL-2.0-only, or the license of the file they change. That includes `camera/imx858/`, `power/rt6160/`,
   `usb/replug/` and `tpu/accel/`. The binding file and `tpu/accel/include/` name their own license at the top.
 - `gpu/first-calc/`, `gpu/normal/gpu-loop.c`, `gpu/normal/phone-loop.sh`, `ai/`, `tools/`, `bluetooth/bt-test.c`,
-  `tpu/driver/build.sh`, `tpu/tests/tpu_stress.cpp` and the documents: MIT.
+  `tpu/driver/build.sh`, `tpu/tests/tpu_stress.cpp`, `tpu/accel/phone-test/idle.sh` and the documents: MIT.
 
 Full texts are in `LICENSES/`. Linked projects have their own licenses.

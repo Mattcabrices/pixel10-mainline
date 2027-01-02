@@ -158,6 +158,8 @@ int tensor_unmap_bo(struct tensor_ctx *ctx, u64 iova)
 	int ret = -ENOENT;
 
 	lockdep_assert_held(&ctx->lock);
+	if (READ_ONCE(ctx->reset_error))
+		return READ_ONCE(ctx->reset_error);
 	if (ctx->closing)
 		return -ENODEV;
 	if (ctx->quarantined)
@@ -166,7 +168,7 @@ int tensor_unmap_bo(struct tensor_ctx *ctx, u64 iova)
 	if (!hw)
 		return -ENODEV;
 	mutex_lock(&hw->lock);
-	if (hw->dead || hw->shutdown_uncertain)
+	if (hw->dead || hw->shutdown_uncertain || hw->recovering || hw->removing)
 		ret = -EIO;
 	else if (ctx->job_inflight || ctx->submitted)
 		ret = -EBUSY;
@@ -248,6 +250,8 @@ int tensor_map_bo(struct tensor_ctx *ctx, struct drm_gem_shmem_object *bo, u64 *
 	int ret;
 
 	lockdep_assert_held(&ctx->lock);
+	if (READ_ONCE(ctx->reset_error))
+		return READ_ONCE(ctx->reset_error);
 	if (ctx->closing || !ctx->vmbox_active)
 		return -ENODEV;
 	if (ctx->quarantined)
@@ -263,7 +267,8 @@ int tensor_map_bo(struct tensor_ctx *ctx, struct drm_gem_shmem_object *bo, u64 *
 	if (!hw)
 		return -ENODEV;
 	mutex_lock(&hw->lock);
-	if (hw->dead || hw->shutdown_uncertain || !hw->power_held ||
+	if (hw->dead || hw->shutdown_uncertain || hw->recovering || hw->removing ||
+	    !hw->power_held ||
 	    tensor_tpu_smmu_translating(ctx->tpu)) {
 		ret = -EIO;
 		goto out;

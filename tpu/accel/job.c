@@ -71,6 +71,8 @@ int tensor_vii_wait(struct tensor_ctx *ctx, struct tensor_job *job, long timeout
 			ret = -ESHUTDOWN;
 		else
 			ret = -ETIMEDOUT;
+	} else if (job->error) {
+		ret = job->error;
 	} else if (job->response.type || mb->protocol_error) {
 		ret = -EPROTO;
 	}
@@ -79,13 +81,18 @@ int tensor_vii_wait(struct tensor_ctx *ctx, struct tensor_job *job, long timeout
 	mutex_lock(&ctx->lock);
 	ctx->job_inflight = false;
 	mutex_lock(&hw->lock);
-	if (ret)
+	if (ret == -ETIMEDOUT && !READ_ONCE(ctx->reset_error))
+		tensor_recover_locked(ctx);
+	else if (ret && !READ_ONCE(ctx->reset_error))
 		tensor_tpu_mark_dead_locked(ctx->tpu, "Uncertain VII completion");
+	if (READ_ONCE(ctx->reset_error))
+		ret = READ_ONCE(ctx->reset_error);
 	else if (hw->dead || ctx->quarantined)
-		ret = -EIO;
-	if (ret)
+		ret = ret ? ret : -EIO;
+	if (ret && !hw->recovering && hw->dead)
 		tensor_ctx_quarantine_locked(ctx);
 	mutex_unlock(&hw->lock);
+	complete_all(&ctx->idle);
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_vii_wait);
@@ -181,6 +188,10 @@ VISIBLE_IF_KUNIT int tensor_submit_vii(struct tensor_ctx *ctx,
 	int ret;
 
 	mutex_lock(&ctx->lock);
+	if (READ_ONCE(ctx->reset_error)) {
+		ret = READ_ONCE(ctx->reset_error);
+		goto unlock_ctx;
+	}
 	if (ctx->closing || !ctx->vmbox_active) {
 		ret = -ENODEV;
 		goto unlock_ctx;
@@ -209,7 +220,8 @@ VISIBLE_IF_KUNIT int tensor_submit_vii(struct tensor_ctx *ctx,
 	mb = &hw->vii;
 
 	mutex_lock(&hw->lock);
-	if (hw->dead || hw->shutdown_uncertain || !hw->power_held ||
+	if (hw->dead || hw->shutdown_uncertain || hw->recovering || hw->removing ||
+	    !hw->power_held ||
 	    tensor_tpu_smmu_translating(ctx->tpu)) {
 		ret = -EIO;
 		goto unlock_hw;
@@ -251,6 +263,7 @@ VISIBLE_IF_KUNIT int tensor_submit_vii(struct tensor_ctx *ctx,
 		goto free_bounce;
 	}
 
+	reinit_completion(&ctx->idle);
 	ctx->job_inflight = true;
 	ctx->submitted = true;
 	tensor_ctx_get(ctx);
@@ -265,6 +278,10 @@ VISIBLE_IF_KUNIT int tensor_submit_vii(struct tensor_ctx *ctx,
 		tensor_buffers_to_cpu(ctx);
 		if (bounce)
 			tensor_iremap_free(hw, bounce, size);
+	} else if (bounce) {
+		/* Recovery reclaims this only after GSA proof and taking ctx->lock. */
+		ctx->retained_cmd_vaddr = bounce;
+		ctx->retained_cmd_size = size;
 	}
 	mutex_unlock(&ctx->lock);
 	tensor_ctx_put(ctx);

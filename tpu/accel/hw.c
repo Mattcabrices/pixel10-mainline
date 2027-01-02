@@ -7,7 +7,6 @@
  * Never touches TPU RESET_CONTROL (+0x190018); all starts/shutdowns go via GSA.
  */
 
-#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -41,7 +40,7 @@
  * them to a fake GSA and fake carveout memory; otherwise they are the real
  * calls. Nothing else changes.
  */
-VISIBLE_IF_KUNIT int tensor_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
+int tensor_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
 {
 	KUNIT_STATIC_STUB_REDIRECT(tensor_gsa_cmd, gsa, cmd);
 	return gsa_send_tpu_cmd(gsa, cmd);
@@ -63,7 +62,7 @@ VISIBLE_IF_KUNIT int tensor_gsa_load_pq(struct device *gsa, dma_addr_t meta,
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_gsa_load_pq);
 
-VISIBLE_IF_KUNIT int tensor_gsa_unload(struct device *gsa)
+int tensor_gsa_unload(struct device *gsa)
 {
 	KUNIT_STATIC_STUB_REDIRECT(tensor_gsa_unload, gsa);
 	return gsa_unload_tpu_fw_image(gsa);
@@ -107,11 +106,12 @@ VISIBLE_IF_KUNIT void tensor_pin_module(void)
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_pin_module);
 
-static bool start;
-module_param(start, bool, 0444);
-MODULE_PARM_DESC(start, "Start TPU firmware once per module load (default off)");
-
-static atomic_t start_consumed = ATOMIC_INIT(0);
+/*
+ * Every start reloads and re-authenticates the firmware, so stay up long
+ * enough for one short-lived client to follow another. Userspace can change
+ * it in power/autosuspend_delay_ms.
+ */
+#define TPU_AUTOSUSPEND_MS	2000
 
 MODULE_FIRMWARE(TPU_FW_NAME);
 
@@ -290,7 +290,7 @@ static int tensor_parse_fw_layout(struct device *dev, const struct firmware *fw,
 	return 0;
 }
 
-static void tensor_unmap_ns_mappings(struct tensor_tpu *tpu)
+static int tensor_unmap_ns_mappings(struct tensor_tpu *tpu)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
 	struct iommu_domain *domain = iommu_get_domain_for_dev(tpu->dev);
@@ -300,8 +300,11 @@ static void tensor_unmap_ns_mappings(struct tensor_tpu *tpu)
 		struct tensor_ns_map *m = &hw->ns_maps[i];
 		size_t p;
 
-		if (domain && m->size)
-			iommu_unmap(domain, m->daddr, m->size);
+		if (m->size && (!domain ||
+		    iommu_unmap(domain, m->daddr, m->size) != m->size)) {
+			tensor_tpu_mark_dead_locked(tpu, "Incomplete firmware unmap");
+			return -EIO;
+		}
 		if (m->pages) {
 			for (p = 0; p < m->nr_pages; p++)
 				if (m->pages[p])
@@ -312,6 +315,7 @@ static void tensor_unmap_ns_mappings(struct tensor_tpu *tpu)
 	}
 	hw->num_ns_maps = 0;
 	hw->num_shared_maps = 0;
+	return 0;
 }
 
 /* Fixed PASID-zero addresses must be excluded from streaming DMA allocation. */
@@ -362,16 +366,18 @@ VISIBLE_IF_KUNIT int tensor_check_fw_iovas(const struct tensor_fw_layout *lay,
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_check_fw_iovas);
 
-static int tensor_install_image_mappings(struct tensor_tpu *tpu,
-					 const struct tensor_image_config *cfg)
+VISIBLE_IF_KUNIT int tensor_install_image_mappings(struct tensor_tpu *tpu,
+						   const struct tensor_image_config *cfg)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
-	struct iommu_domain *domain = iommu_get_domain_for_dev(tpu->dev);
-	u32 num_ns = le32_to_cpu(cfg->num_ns_iommu_mappings);
-	u32 num_iommu = le32_to_cpu(cfg->num_iommu_mappings);
-	u32 i;
+	struct iommu_domain *domain;
+	u32 num_ns, num_iommu, i;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(tensor_install_image_mappings, tpu, cfg);
+	domain = iommu_get_domain_for_dev(tpu->dev);
+	num_ns = le32_to_cpu(cfg->num_ns_iommu_mappings);
+	num_iommu = le32_to_cpu(cfg->num_iommu_mappings);
 	if (!domain)
 		return -ENODEV;
 	if (num_ns > TPU_IMG_CFG_MAX_NS_MAPS ||
@@ -485,6 +491,7 @@ err_unmap:
 	tensor_unmap_ns_mappings(tpu);
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tensor_install_image_mappings);
 
 int tensor_iremap_alloc(struct tensor_tpu_hw *hw, size_t size,
 			void **vaddr, dma_addr_t *daddr)
@@ -787,8 +794,14 @@ void tensor_tpu_mark_dead_locked(struct tensor_tpu *tpu, const char *why)
 	dev_err(tpu->dev, "%s; TPU marked dead, restart the phone\n", why);
 	hw->dead = true;
 	if (hw->power_held && tpu->dev->pm_domain) {
-		/* Do not release the domain or permit a module reload after failure. */
+		/*
+		 * Do not release the domain or permit a module reload after
+		 * failure. These references are never dropped. The one on the
+		 * SMMU keeps it up even if the supplier link goes away.
+		 */
 		tensor_pin_module();
+		pm_runtime_get_noresume(tpu->dev);
+		pm_runtime_get_noresume(hw->smmu);
 		tensor_vii_disable_irq(&hw->vii);
 		tensor_kci_disable_irq(&hw->kci);
 	} else {
@@ -840,7 +853,8 @@ static void tensor_put_device(void *data)
 	put_device(data);
 }
 
-static struct device *tensor_supplier(struct device *dev, const char *property)
+static struct device *tensor_supplier(struct device *dev, const char *property,
+				      u32 link_flags)
 {
 	struct platform_device *pdev;
 	struct device_node *node;
@@ -859,19 +873,23 @@ static struct device *tensor_supplier(struct device *dev, const char *property)
 	ret = devm_add_action_or_reset(dev, tensor_put_device, supplier);
 	if (ret)
 		return ERR_PTR(ret);
-	if (!device_link_add(dev, supplier, DL_FLAG_AUTOREMOVE_CONSUMER) ||
+	if (!device_link_add(dev, supplier,
+			     DL_FLAG_AUTOREMOVE_CONSUMER | link_flags) ||
 	    !dev_get_drvdata(supplier))
 		return ERR_PTR(-EPROBE_DEFER);
 
 	return supplier;
 }
 
-static int tensor_check_domain(struct device *dev, struct device *smmu)
+VISIBLE_IF_KUNIT int tensor_check_domain(struct device *dev, struct device *smmu)
 {
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	struct iommu_fwspec *spec = dev_iommu_fwspec_get(dev);
+	struct iommu_domain *domain;
+	struct iommu_fwspec *spec;
 	unsigned int i;
 
+	KUNIT_STATIC_STUB_REDIRECT(tensor_check_domain, dev, smmu);
+	domain = iommu_get_domain_for_dev(dev);
+	spec = dev_iommu_fwspec_get(dev);
 	/* The IOMMU core attaches the default domain before probe. */
 	if (!domain || !iommu_is_dma_domain(domain) || !spec ||
 	    spec->iommu_fwnode != dev_fwnode(smmu) || spec->num_ids != 10)
@@ -881,50 +899,26 @@ static int tensor_check_domain(struct device *dev, struct device *smmu)
 			return -EINVAL;
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(tensor_check_domain);
 
-static int tensor_power_get_locked(struct tensor_tpu *tpu)
+/*
+ * The caller's runtime PM reference on the TPU holds the power domain and,
+ * through the supplier link, the SMMU. Check that it did, and record it.
+ */
+static int tensor_power_check_locked(struct tensor_tpu *tpu)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
 	struct device *dev = tpu->dev;
-	int ret;
-
-	if (hw->power_held)
-		return 0;
 
 	if (!pm_runtime_enabled(hw->smmu) || !hw->smmu->pm_domain ||
 	    dev->pm_domain != hw->smmu->pm_domain)
 		return -EOPNOTSUPP;
 
-	ret = pm_runtime_resume_and_get(hw->smmu);
-	if (ret < 0)
-		return ret;
-
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0) {
-		pm_runtime_put_sync(hw->smmu);
-		return ret;
-	}
-
-	if (!pm_runtime_active(hw->smmu) || !pm_runtime_active(dev)) {
-		pm_runtime_put_sync(dev);
-		pm_runtime_put_sync(hw->smmu);
+	if (!pm_runtime_active(hw->smmu) || !pm_runtime_active(dev))
 		return -EIO;
-	}
 
 	hw->power_held = true;
 	return 0;
-}
-
-static void tensor_power_put_locked(struct tensor_tpu *tpu)
-{
-	struct tensor_tpu_hw *hw = tpu->hw;
-
-	if (!hw->power_held)
-		return;
-
-	pm_runtime_put_sync(tpu->dev);
-	pm_runtime_put_sync(hw->smmu);
-	hw->power_held = false;
 }
 
 static void tensor_enter_uncertain_shutdown_locked(struct tensor_tpu *tpu)
@@ -936,13 +930,22 @@ static void tensor_enter_uncertain_shutdown_locked(struct tensor_tpu *tpu)
 
 	hw->shutdown_uncertain = true;
 	/*
-	 * The bound device owns both PM references and its supplier links.
-	 * Do not drop either count or the IOMMU mappings while DMA is possible.
+	 * tensor_tpu_mark_dead_locked() took PM references for good.
+	 * Do not drop them or the IOMMU mappings while DMA is possible.
 	 * Retain the rings and pool too. Firmware may still access them.
 	 */
 }
 
-VISIBLE_IF_KUNIT int tensor_shutdown_and_unload_locked(struct tensor_tpu *tpu)
+/*
+ * Stop the TPU: the counterpart of tensor_start_locked(), and a no-op if it is
+ * not running. The caller holds hw->lock, the device is not runtime suspended,
+ * and no client context is attached.
+ *
+ * On success GSA has confirmed that the TPU is off and the firmware unloaded.
+ * The caller may then drop power or start again. On failure the TPU is marked
+ * dead and power must stay on. Takes and drops no runtime PM reference.
+ */
+int tensor_shutdown_and_unload_locked(struct tensor_tpu *tpu)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
 	int ret = 0;
@@ -981,9 +984,11 @@ VISIBLE_IF_KUNIT int tensor_shutdown_and_unload_locked(struct tensor_tpu *tpu)
 		hw->fw_loaded = false;
 	}
 
-	tensor_unmap_ns_mappings(tpu);
+	ret = tensor_unmap_ns_mappings(tpu);
+	if (ret)
+		return ret;
 	tensor_teardown_shared(hw, hw->power_held);
-	tensor_power_put_locked(tpu);
+	hw->power_held = false;
 	return ret;
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_shutdown_and_unload_locked);
@@ -1036,38 +1041,84 @@ VISIBLE_IF_KUNIT int tensor_gsa_start_locked(struct tensor_tpu *tpu)
 }
 EXPORT_SYMBOL_IF_KUNIT(tensor_gsa_start_locked);
 
+VISIBLE_IF_KUNIT int tensor_get_firmware(struct tensor_tpu *tpu,
+					 const struct firmware **fw,
+					 struct tensor_fw_layout *lay)
+{
+	LIST_HEAD(regions);
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(tensor_get_firmware, tpu, fw, lay);
+	ret = request_firmware(fw, TPU_FW_NAME, tpu->dev);
+	if (ret)
+		return ret;
+
+	ret = tensor_parse_fw_layout(tpu->dev, *fw, lay);
+	if (ret)
+		goto release;
+
+	iommu_get_resv_regions(tpu->dev, &regions);
+	ret = tensor_check_fw_iovas(lay, &regions);
+	iommu_put_resv_regions(tpu->dev, &regions);
+	if (ret) {
+		dev_err(tpu->dev, "Firmware IOVAs outside DMA reservation\n");
+		goto release;
+	}
+	return 0;
+
+release:
+	release_firmware(*fw);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(tensor_get_firmware);
+
+/* Exact KCI handshake order: EXCHANGE_INFO -> MAP_LOG -> MAP_TRACE. */
+VISIBLE_IF_KUNIT int tensor_fw_handshake(struct tensor_tpu_hw *hw)
+{
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(tensor_fw_handshake, hw);
+	ret = tensor_kci_exchange_info(&hw->kci, hw->kci_bounce_vaddr,
+				       hw->kci_bounce_daddr, &hw->fw_info);
+	if (ret)
+		return ret;
+
+	ret = tensor_kci_map_telemetry(&hw->kci, TPU_KCI_CODE_MAP_LOG_BUFFER,
+				       hw->log0_daddr, hw->log0_size);
+	if (ret)
+		return ret;
+
+	return tensor_kci_map_telemetry(&hw->kci, TPU_KCI_CODE_MAP_TRACE_BUFFER,
+					hw->trace0_daddr, hw->trace0_size);
+}
+EXPORT_SYMBOL_IF_KUNIT(tensor_fw_handshake);
+
+/*
+ * Load and start the firmware. The caller holds hw->lock and a runtime PM
+ * reference on the TPU, and the TPU is stopped: never started, or
+ * tensor_shutdown_and_unload_locked() succeeded. Nothing is assumed to have
+ * survived since then; the SMMU is checked again each time.
+ *
+ * On failure the TPU is either stopped again, and may be retried, or marked
+ * dead. Takes and drops no runtime PM reference.
+ */
 static int tensor_start_locked(struct tensor_tpu *tpu)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
 	const struct firmware *fw;
 	struct tensor_fw_layout lay;
-	LIST_HEAD(regions);
 	int ret;
 
 	if (hw->dead || hw->shutdown_uncertain)
 		return -EIO;
 	if (hw->active_pasid_ctxs)
 		return -EBUSY;
-	if (atomic_cmpxchg(&start_consumed, 0, 1) != 0)
-		return -EBUSY;
 
-	ret = request_firmware(&fw, TPU_FW_NAME, tpu->dev);
+	ret = tensor_get_firmware(tpu, &fw, &lay);
 	if (ret)
 		return ret;
 
-	ret = tensor_parse_fw_layout(tpu->dev, fw, &lay);
-	if (ret)
-		goto release;
-
-	iommu_get_resv_regions(tpu->dev, &regions);
-	ret = tensor_check_fw_iovas(&lay, &regions);
-	iommu_put_resv_regions(tpu->dev, &regions);
-	if (ret) {
-		dev_err(tpu->dev, "Firmware IOVAs outside DMA reservation\n");
-		goto release;
-	}
-
-	ret = tensor_power_get_locked(tpu);
+	ret = tensor_power_check_locked(tpu);
 	if (ret)
 		goto release;
 
@@ -1124,19 +1175,7 @@ static int tensor_start_locked(struct tensor_tpu *tpu)
 	if (ret)
 		goto err_cleanup;
 
-	/* Exact KCI handshake order: EXCHANGE_INFO -> MAP_LOG -> MAP_TRACE. */
-	ret = tensor_kci_exchange_info(&hw->kci, hw->kci_bounce_vaddr,
-				       hw->kci_bounce_daddr, &hw->fw_info);
-	if (ret)
-		goto err_cleanup;
-
-	ret = tensor_kci_map_telemetry(&hw->kci, TPU_KCI_CODE_MAP_LOG_BUFFER,
-				       hw->log0_daddr, hw->log0_size);
-	if (ret)
-		goto err_cleanup;
-
-	ret = tensor_kci_map_telemetry(&hw->kci, TPU_KCI_CODE_MAP_TRACE_BUFFER,
-				       hw->trace0_daddr, hw->trace0_size);
+	ret = tensor_fw_handshake(hw);
 	if (ret)
 		goto err_cleanup;
 
@@ -1161,11 +1200,94 @@ err_cleanup:
 	return ret;
 
 err_power:
-	tensor_power_put_locked(tpu);
+	hw->power_held = false;
 release:
 	release_firmware(fw);
 	return ret;
 }
+
+/*
+ * Get the TPU powered and its firmware running, starting it if needed. The
+ * first user pays for the start. Sleeps, and not interruptibly: once GSA has
+ * been asked to load or start the firmware, the outcome must be known.
+ *
+ * May wait for a running runtime suspend, which takes hw->lock, so the caller
+ * must not hold that lock. Holding a ctx->lock is fine.
+ *
+ * Returns -EAGAIN during timeout recovery. Call tensor_recovery_wait() without
+ * any lock held, as recovery takes the lock of each context, and try again.
+ */
+int tensor_tpu_pm_get(struct tensor_tpu *tpu)
+{
+	struct tensor_tpu_hw *hw = tpu->hw;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(tpu->dev);
+	if (ret < 0) {
+		dev_err_ratelimited(tpu->dev, "TPU power-up failed (%d)\n", ret);
+		return -ENODEV;
+	}
+
+	mutex_lock(&hw->lock);
+	if (hw->dead) {
+		ret = -EIO;
+	} else if (hw->removing) {
+		ret = -ENODEV;
+	} else if (hw->recovering) {
+		ret = -EAGAIN;
+	} else if (!hw->fw_running) {
+		ret = tensor_start_locked(tpu);
+		if (ret) {
+			dev_err_ratelimited(tpu->dev, "TPU start failed (%d)\n", ret);
+			/* -ENOENT, for one, would read as a bad handle. */
+			if (hw->dead)
+				ret = -EIO;
+			else if (ret != -ENOMEM)
+				ret = -ENODEV;
+		}
+	}
+	mutex_unlock(&hw->lock);
+
+	if (ret)
+		tensor_tpu_pm_put(tpu);
+	return ret;
+}
+EXPORT_SYMBOL_IF_KUNIT(tensor_tpu_pm_get);
+
+void tensor_tpu_pm_put(struct tensor_tpu *tpu)
+{
+	pm_runtime_put_autosuspend(tpu->dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(tensor_tpu_pm_put);
+
+/*
+ * An error keeps the power on. Runtime PM gets here only without users. System
+ * sleep also gets here with clients attached: their state lives in the
+ * firmware and cannot be saved, so refuse to sleep rather than lose it.
+ */
+static int tensor_tpu_runtime_suspend(struct device *dev)
+{
+	struct tensor_tpu *tpu = dev_get_drvdata(dev);
+	struct tensor_tpu_hw *hw = tpu->hw;
+	int ret = -EBUSY;
+
+	mutex_lock(&hw->lock);
+	if (!hw->dead && !hw->recovering && !hw->active_pasid_ctxs) {
+		bool running = hw->fw_running;
+
+		ret = tensor_shutdown_and_unload_locked(tpu);
+		if (ret)
+			ret = -EBUSY; /* Not a runtime PM error: TPU is dead. */
+		else if (running)
+			dev_info(dev, "TPU stopped\n");
+	}
+	mutex_unlock(&hw->lock);
+	return ret;
+}
+
+/* There is no resume callback: tensor_tpu_pm_get() starts the firmware. */
+DEFINE_RUNTIME_DEV_PM_OPS(tensor_tpu_pm_ops, tensor_tpu_runtime_suspend, NULL, NULL);
+EXPORT_SYMBOL_IF_KUNIT(tensor_tpu_pm_ops);
 
 int tensor_tpu_hw_init(struct tensor_tpu *tpu)
 {
@@ -1181,7 +1303,7 @@ int tensor_tpu_hw_init(struct tensor_tpu *tpu)
 	mutex_init(&hw->lock);
 	tpu->hw = hw;
 
-	hw->smmu = tensor_supplier(dev, "iommus");
+	hw->smmu = tensor_supplier(dev, "iommus", DL_FLAG_PM_RUNTIME);
 	if (IS_ERR(hw->smmu))
 		return PTR_ERR(hw->smmu);
 	ret = tensor_check_domain(dev, hw->smmu);
@@ -1206,7 +1328,7 @@ int tensor_tpu_hw_init(struct tensor_tpu *tpu)
 			return -ENOMEM;
 	}
 
-	hw->gsa = tensor_supplier(dev, "gsa-device");
+	hw->gsa = tensor_supplier(dev, "gsa-device", 0);
 	if (IS_ERR(hw->gsa))
 		return PTR_ERR(hw->gsa);
 
@@ -1233,31 +1355,24 @@ int tensor_tpu_hw_init(struct tensor_tpu *tpu)
 			 sizeof(struct tensor_vii_cmd),
 			 sizeof(struct tensor_vii_resp));
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-
-	mutex_lock(&hw->lock);
-	if (start)
-		ret = tensor_start_locked(tpu);
-	mutex_unlock(&hw->lock);
-
-	return ret;
-}
-
-bool tensor_tpu_quarantined(struct tensor_tpu *tpu)
-{
-	return tpu->hw && tpu->hw->dead;
+	pm_runtime_set_autosuspend_delay(dev, TPU_AUTOSUSPEND_MS);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_enable(dev);
+	return 0;
 }
 
 void tensor_tpu_hw_fini(struct tensor_tpu *tpu)
 {
 	struct tensor_tpu_hw *hw = tpu->hw;
 
-	if (!hw)
+	/* Stops the TPU if the autosuspend timer has not done so yet. */
+	pm_runtime_dont_use_autosuspend(tpu->dev);
+	if (!pm_runtime_force_suspend(tpu->dev))
 		return;
 
+	tensor_recovery_stop(tpu);
 	mutex_lock(&hw->lock);
-	tensor_shutdown_and_unload_locked(tpu);
+	tensor_tpu_mark_dead_locked(tpu, "TPU still in use at unbind");
 	mutex_unlock(&hw->lock);
 }
+EXPORT_SYMBOL_IF_KUNIT(tensor_tpu_hw_fini);
