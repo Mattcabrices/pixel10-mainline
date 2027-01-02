@@ -1,0 +1,66 @@
+#!/bin/sh
+# Run omamobile's interface from the separate Arch system, in place of ours.
+#   session omamobile | alpine      switch between the two
+#   session boot [ui|nowifi|bare] | start CMD-FILE | stop | status | shell 'cmd'      Alpine stays untouched.
+R=/data/arch/root S=/run/arch-session
+D=-net_admin,-sys_module,-mknod,-sys_rawio,-sys_boot,-sys_time,-syslog
+find_touch() {
+    for s in /sys/class/input/event*; do
+        v=$(awk '{print $NF}' "$s/device/capabilities/abs") || continue
+        [ $(( 0x$v >> 53 & 1 )) = 1 ] && { echo "${s##*/}"; return 0; }
+    done; return 1
+}
+inside() {
+    set -e
+    mount --bind "$R" "$R"
+    mount -t proc -o nosuid,nodev,noexec proc "$R/proc"
+    mount --bind /sys "$R/sys"; mount -o remount,bind,ro,nosuid,nodev,noexec "$R/sys"
+    # The one hardware setting that stays writable: how bright the screen is. Not its power switch (bl_power).
+    l=$(readlink -f "$(ls -d /sys/class/backlight/* | head -1)")/brightness
+    [ ! -f "$l" ] || { chown 0:1000 "$l"; chmod 664 "$l"; mount --bind "$l" "$R$l"; mount -o remount,bind,rw,nosuid,nodev,noexec "$R$l"; }
+    mount -t tmpfs -o size=256m,mode=755,nosuid,nodev run "$R/run"
+    mount -t tmpfs -o size=1g,mode=1777,nosuid,nodev tmp "$R/tmp"
+    # Only harmless devices, the screen, the touchscreen and the graphics chip. No disks.
+    mount -t tmpfs -o size=4m,mode=755,nosuid,noexec dev "$R/dev"
+    for d in null zero full random urandom tty; do : > "$R/dev/$d"; mount --bind "/dev/$d" "$R/dev/$d"; done
+    mkdir -p "$R/dev/pts" "$R/dev/shm" "$R/dev/mqueue" "$R/dev/dri" "$R/dev/input" "$R/run/udev/data" "$R/run/dbus"
+    mount -t mqueue -o nosuid,nodev,noexec mqueue "$R/dev/mqueue"
+    mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5,nosuid,noexec devpts "$R/dev/pts"
+    ln -s pts/ptmx "$R/dev/ptmx"; ln -s /proc/self/fd "$R/dev/fd"
+    mount -t tmpfs -o size=1g,mode=1777,nosuid,nodev shm "$R/dev/shm"
+    for d in card0 card1 renderD128; do mknod "$R/dev/dri/$d" c $(tr : ' ' < /sys/class/drm/$d/dev); chown 0:1000 "$R/dev/dri/$d"; chmod 660 "$R/dev/dri/$d"; printf 'I:1\n' > "$R/run/udev/data/c$(cat /sys/class/drm/$d/dev)"; done
+    t=$(find_touch); mknod "$R/dev/input/$t" c $(tr : ' ' < /sys/class/input/$t/dev); chmod 600 "$R/dev/input/$t"
+    printf 'I:1\nE:ID_INPUT=1\nE:ID_INPUT_TOUCHSCREEN=1\n' > "$R/run/udev/data/c$(cat /sys/class/input/$t/dev)"
+    chmod -R a+rX "$R/run/udev"; [ "$1" = systemd ] || { mkdir -p "$R/run/user/1000"; chown 1000:1000 "$R/run/user/1000"; chmod 700 "$R/run/user/1000"; }
+    cp /etc/resolv.conf "$R/run/resolv.conf"; chmod 644 "$R/run/resolv.conf"
+    # Arch becomes the real root here, not a folder: sandboxes work, and Alpine and its disks are out of reach.
+    cd "$R"; mount --move . /
+    [ "$1" != systemd ] || exec env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin HOME=/root LANG=C.UTF-8 chroot . /opt/setup/inside-systemd.sh "$2"
+    exec env -i PATH=/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin HOME=/root LANG=C.UTF-8 chroot . /bin/bash /opt/setup/inside-session.sh "$1"
+}
+ns() { for s in /proc/[0-9]*/status; do grep -q "^PPid:[[:space:]]*$1\$" "$s" 2>/dev/null && { s=${s#/proc/}; echo "${s%/status}"; return; }; done; }
+# Ends the starter of our interface. Otherwise it keeps waiting for volume up, and would start ours on top of omamobile.
+quiet() { U=/run/ui-start; i=0; while [ -s $U/pid ] && kill -0 "$(cat $U/pid)" 2>/dev/null; do : > $U/stop; sleep 1; i=$((i+1)); [ $i -lt 40 ] || { echo "the interface starter did not end"; return 1; }; done; rm -f $U/stop; }
+case "$1" in
+  start) mkdir -p $S; [ -s $S/pid ] && kill -0 "$(cat $S/pid)" 2>/dev/null && { echo "already running"; exit 1; }
+     [ -c /dev/dri/renderD128 ] || { echo "no graphics chip"; exit 1; }; pidof sway >/dev/null && { echo "our interface still runs"; exit 1; }
+     unshare --mount --uts --ipc --propagation private --pid --fork "$0" inside "$2" "${4:-}" > $S/log 2>&1 </dev/null & echo $! > $S/pid; nohup /data/arch/dark-guard ${3:-180} "$(cat $S/pid)" >/dev/null 2>&1 </dev/null & echo "started" ;;
+  boot) exec "$0" start systemd "${3:-180}" "${2:-ui}" ;;     # systemd as the first process; "bare" = no interface
+  omamobile) # Bluetooth starts itself in the first 90 s after power-on and needs Wi-Fi left alone.
+     i=0; while [ -d /run/bt-start ] && ! dmesg | grep -q "bt-start: .*\(is up\|STOP\)"; do [ $i != 0 ] || echo "waiting for Bluetooth to finish starting"; sleep 2; i=$((i+1)); [ $i -lt 60 ] || break; done
+     w=$(pidof sway); /data/private/os-bin/launch.sh stop
+     # Stopped on purpose while healthy: not a graphics crash, so clear the guard's "did not finish" note.
+     [ -z "$w" ] || /data/private/os-bin/gpu/gpu-on retry; quiet; "$0" boot || exit 1; exec /data/arch/wifi take ;;
+  alpine) "$0" stop || exit 1; quiet
+     # Through its own starter, which also handles its restart and power-off buttons.
+     setsid /usr/local/bin/ui-start start >/dev/null 2>&1 </dev/null &
+     i=0; until pidof sway >/dev/null; do sleep 1; i=$((i+1)); [ $i -lt 40 ] || { echo "our interface did not start: press volume up, or restart the phone"; exit 1; }; done
+     sleep 4; pidof sway >/dev/null && echo "our interface is up" || { echo "our interface ended: press volume up, or restart the phone"; exit 1; } ;;
+  inside) inside "$2" "$3" ;;
+  stop) p=$(cat $S/pid 2>/dev/null) || exit 0; [ ! -e /run/arch-wifi/state ] || /data/arch/wifi give; c=$(ns "$p"); # systemd shuts down in order on signal 37 (SIGRTMIN+3); the plain script on TERM.
+     if [ -n "$c" ]; then grep -q systemd "/proc/$c/comm" && kill -37 "$c" || kill -TERM "$c"; fi
+     i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 45 ]; do sleep 1; i=$((i+1)); done
+     kill -0 "$p" 2>/dev/null && { echo "still stopping"; exit 1; }; rm -f $S/pid; echo stopped ;;
+  shell) c=$(ns "$(cat $S/pid)"); shift; nsenter -t "$c" -m -u -i -p /usr/bin/env -i PATH=/usr/local/bin:/usr/bin HOME=/root LANG=C.UTF-8 setpriv --bounding-set $D --inh-caps $D /bin/bash -c "$*" ;;
+  status) cat $S/log ;;
+esac

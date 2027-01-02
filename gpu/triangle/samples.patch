@@ -1,0 +1,49 @@
+From c223ae27cf0283ca51a1a036157bac8cefcabbdc Mon Sep 17 00:00:00 2001
+From: Ryan Saari <ryan@smokyproduct.co>
+Date: Fri, 18 Dec 2026 18:14:15 -0500
+Subject: [PATCH] drm/imagination: set isp_samples_per_pixel for DXT-48-1536
+
+Populate has_isp_samples_per_pixel and isp_samples_per_pixel = 4 in the
+built-in Volcanic DXT-48-1536 (71.2.2448.1212) BVNC entry.
+
+Without this field, DRM_IOCTL_PVR_CREATE_HWRT_DATASET unconditionally
+fails with -EINVAL in pvr_hwrt.c when get_cr_te_aa_val() and
+get_cr_isp_mtile_size_val() query PVR_FEATURE_VALUE(pvr_dev,
+isp_samples_per_pixel, ...).
+
+Observed on live Volcanic hardware running 7.3.0-rc6-omamobile:
+DRM_IOCTL_PVR_CREATE_HWRT_DATASET failed with errno=22 (EINVAL) for an
+8x8 1-sample single-layer framebuffer with valid local/global free lists.
+Cross-checked against Mesa's DXT-48-1536 device_info table
+(isp_samples_per_pixel = 4).
+
+Fixes: 04b059fcad95 ("drm/imagination: add Volcanic architecture, DXT-48-1536, and MMUv4 support")
+Assisted-by: Antigravity
+Signed-off-by: Ryan Saari <ryan@smokyproduct.co>
+---
+ drivers/gpu/drm/imagination/pvr_device_info.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/gpu/drm/imagination/pvr_device_info.c b/drivers/gpu/drm/imagination/pvr_device_info.c
+index c65735175..4942ab287 100644
+--- a/drivers/gpu/drm/imagination/pvr_device_info.c
++++ b/drivers/gpu/drm/imagination/pvr_device_info.c
+@@ -285,6 +285,7 @@ static const struct pvr_volcanic_bvnc_entry pvr_volcanic_bvnc_table[] = {
+ 			.has_host_security_version = true,
+ 			.has_irq_per_os = true,
+ 			.has_isp_max_tiles_in_flight = true,
++			.has_isp_samples_per_pixel = true,
+ 			.has_max_partitions = true,
+ 			.has_mmu_version = true,
+ 			.has_num_clusters = true,
+@@ -317,6 +318,7 @@ static const struct pvr_volcanic_bvnc_entry pvr_volcanic_bvnc_table[] = {
+ 			.fbcdc_architecture = 6,
+ 			.host_security_version = 4,
+ 			.isp_max_tiles_in_flight = 24,
++			.isp_samples_per_pixel = 4,
+ 			.max_partitions = 16,
+ 			.mmu_version = 4,
+ 			.num_clusters = 6,
+-- 
+2.98.0
+

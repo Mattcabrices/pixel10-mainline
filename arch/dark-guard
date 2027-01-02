@@ -1,0 +1,24 @@
+#!/bin/sh
+# While Arch's interface runs: dark after $1 s without touch, back on a touch. Brightness only, the panel stays powered.
+# Wakes at the level chosen with the slider, and keeps that level for the next start.
+B=$(ls -d /sys/class/backlight/* | head -1); full=$(cat "$B/max_brightness"); max=${1:-180}; pid=$2
+K=/data/arch/brightness; low=$((full / 100)); usual=$((full * 2 / 5))
+ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge $low ] && [ "$1" -le "$full" ]; }
+t() { awk '/spi0\.0/{print $2;exit}' /proc/interrupts; }
+set_to() { echo "$1" > "$B/brightness"; }
+leave() { set_to $on; echo $on > $K.new && mv $K.new $K; exit 0; }
+trap leave TERM INT
+on=$(cat $K 2>/dev/null); ok "$on" || on=$usual
+set_to $on; last=$(t); idle=0; dark=0
+while kill -0 "$pid" 2>/dev/null; do
+  n=$(t); v=$(cat "$B/brightness")
+  if [ $dark = 1 ]; then
+    if [ "$n" != "$last" ]; then set_to $on; dark=0; idle=0
+    elif [ "$v" != 0 ]; then dark=0; idle=0; fi          # something else switched the light back on
+  else
+    if ok "$v"; then on=$v; else set_to $on; fi          # follow the slider; never stay too dark to see
+    if [ "$n" != "$last" ]; then idle=0; else idle=$((idle+1)); [ $idle -ge $((max*2)) ] && { set_to 0; dark=1; }; fi
+  fi
+  last=$n; usleep 500000
+done
+leave

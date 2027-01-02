@@ -18,7 +18,7 @@ Vulkan driver is [FreePVR](https://github.com/freesilicon/mesa). See
 [CREDITS.md](CREDITS.md) for who did what, including how much of this was
 written by AI.
 
-## Results so far (2027-01-01, one phone, Linux 7.3-rc6 based)
+## Results so far (2027-01-02, one phone, Linux 7.3-rc6 based)
 
 | Part | State |
 |---|---|
@@ -34,7 +34,10 @@ written by AI.
 | Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
 | Bluetooth | **Starts by itself and finds devices:** BCM4390B1 over its direct serial port, up about 91 seconds after start because the firmware loads slowly. Needs Wi-Fi to be connected. Pairing and sound not tested. See `bluetooth/` |
 | GPU AI | Correct answers, but slower than the CPU |
-| GPU drawing, heavy load, heat | **Not tested** |
+| GPU drawing | **Works on the screen:** a turning triangle at 120 pictures/s with every checked pixel right, and the whole touch interface. Scrolling: 92 pictures/s, processor 20. Chromium's toolbar icons come out garbled, so the processor draws those. See `gpu/triangle/`, `gpu/interface/` |
+| GPU heavy load, heat | **Not tested** |
+| omamobile's interface | **Runs from a separate Arch Linux system, started by hand:** home screen, touch keyboard, Chromium, Wi-Fi menu and brightness slider. No sound, no Bluetooth while it runs, and the lock screen is not finished. See `arch/` |
+| Modem, sound, sleep | **Not working** |
 | TPU | **Runs a small model in tests:** Qwen2.5 1.5B, 8-bit, 201.5 tokens/s reading and 8.4 writing at 50 °C. The driver port is in `tpu/`. Read its safety rules first |
 | TPU, new driver | A smaller driver in the kernel's own style: 40 million answers in 30 seconds, 0 wrong, and it survives programs killed mid-job. See `tpu/accel/` |
 | Cameras | **Not working, not powered.** A draft sensor driver passes tests with pretend hardware only. See `camera/` |
@@ -90,6 +93,8 @@ It is a backup phone and goes back to Android from time to time, mostly for trav
 | `gpu/normal/` | The repeat test, and the kernel driver changes used for it |
 | `gpu/first-load.patch` | Cautious first-start version of the driver that never frees GPU memory |
 | `gpu/temp-test/`, `gpu/image-15/` | Test modules: GPU temperature, and switching the GPU nodes on by hand |
+| `gpu/triangle/`, `gpu/interface/` | First drawing tests, and the touch interface drawn by the GPU, with the kernel and Mesa changes they needed |
+| `arch/` | Scripts that run omamobile's interface from its own Arch Linux system beside Alpine |
 | `patches/kernel/` | Small kernel changes. Many are marked `TEST` and are not meant for submission |
 | `ai/` | Scripts for running and timing the model on the phone |
 | `ai/harness/` | The coding assistant: chat program for the PC, and the locked room its commands run in on the phone |

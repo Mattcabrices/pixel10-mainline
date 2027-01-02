@@ -1,0 +1,71 @@
+#!/bin/sh
+# Hands Wi-Fi from Alpine to omamobile's NetworkManager and back. Runs on Alpine's side.
+#   wifi take     omamobile gets Wi-Fi; a watcher gives it back to Alpine if it does not work or later breaks
+#   wifi give     back to Alpine
+#   wifi status
+# Only NetworkManager and its sign-in helper get network rights; everything else in omamobile stays without.
+# Bluetooth shares the chip: its radio goes quiet first (no power line changes) and returns afterwards.
+# For tests: FAIL=no-nm leaves NetworkManager out, so the watcher has to give Wi-Fi back.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; umask 077
+S=/run/arch-session W=/run/wifi G=/run/arch-wifi LIMIT=45
+D=-sys_module,-mknod,-sys_rawio,-sys_boot,-sys_time,-syslog
+mkdir -p $G
+say() { echo "wifi: $*"; echo "wifi-handover: $*" > /dev/kmsg; }
+first() { p=$(cat $S/pid 2>/dev/null) || return 1
+    for s in /proc/[0-9]*/status; do grep -q "^PPid:[[:space:]]*$p\$" "$s" 2>/dev/null && { s=${s#/proc/}; echo "${s%/status}"; return 0; }; done; return 1; }
+theirs() { for p in $(pidof "$1"); do [ "$(readlink /proc/$p/ns/pid)" != "$(readlink /proc/self/ns/pid)" ] && echo $p; done; }
+ours() { for p in $(pidof "$1"); do [ "$(readlink /proc/$p/ns/pid)" = "$(readlink /proc/self/ns/pid)" ] && echo $p; done; }
+end() { # end PIDS: asks them to stop, waits up to 8 s
+    [ -n "$1" ] || return 0; kill -TERM $1 2>/dev/null; i=0
+    while [ $i -lt 40 ]; do a=; for q in $1; do kill -0 $q 2>/dev/null && a=1; done; [ -z "$a" ] && return 0; usleep 200000; i=$((i+1)); done; return 1; }
+online() { ip -4 addr show wlan0 | grep -q "inet " || return 1
+    r=$(ip route | sed -n "s/^default via \([0-9.]*\) dev wlan0.*/\1/p" | head -1); [ -n "$r" ] && ping -c 1 -W 2 "$r" >/dev/null 2>&1; }
+give() {
+    mkdir $G/giving 2>/dev/null || { echo "already giving back"; i=0; while [ -d $G/giving ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; return 0; }
+    w=$(cat $G/watch 2>/dev/null); rm -f $G/watch; [ -z "$w" ] || [ "$w" = "$$" ] || kill "$w" 2>/dev/null
+    end "$(theirs NetworkManager)" || kill -KILL $(theirs NetworkManager)
+    end "$(theirs wpa_supplicant)" || kill -KILL $(theirs wpa_supplicant)
+    [ -n "$(ours wpa_supplicant)" ] || { ip addr flush dev wlan0; ip link set wlan0 up; wifi-join saved > $W/join.log 2>&1; }
+    i=0; until online || [ $i -ge 20 ]; do sleep 1; i=$((i+1)); done
+    online && say "Alpine has Wi-Fi" || say "Alpine is still trying to join"
+    if [ -e $G/bt-was-up ] && online; then bt-test up >/dev/null 2>&1 && say "Bluetooth is back" || say "Bluetooth did not come back"; rm -f $G/bt-was-up; fi
+    rm -f $G/state; rmdir $G/giving
+}
+watch() {
+    i=0; while [ $i -lt $LIMIT ]; do online && [ -n "$(theirs NetworkManager)" ] && break; sleep 1; i=$((i+1)); done
+    [ $i -lt $LIMIT ] || { say "omamobile did not connect in $LIMIT s, giving Wi-Fi back"; give; exit 1; }
+    echo ready > $G/state; say "omamobile has Wi-Fi"
+    # Wi-Fi off or another network is the user's choice. Only a program that ended means something broke.
+    while sleep 3; do
+        [ -n "$(theirs NetworkManager)" ] && [ -n "$(theirs wpa_supplicant)" ] || { say "a network program ended, giving Wi-Fi back"; give; exit 1; }
+        c=$(first) && f=/proc/$c/root/run/resolv.conf && [ -s $f ] && ! cmp -s $f /etc/resolv.conf && cat $f > /etc/resolv.conf
+    done
+}
+profile() { # the saved network, from wpa_supplicant's format to NetworkManager's; nothing is shown
+    awk 'function hex(h, i,o){o="";for(i=1;i<length(h);i+=2)o=o (index("0123456789abcdef",substr(h,i,1))-1)*16+index("0123456789abcdef",substr(h,i+1,1))-1 ";";return o}
+    /^ *ssid=/{s=$0;sub(/^ *ssid=/,"",s)} /^ *psk=/{k=$0;sub(/^ *psk=/,"",k);if(k~/^".*"$/)k=substr(k,2,length(k)-2);n=split(k,b,"\\");k=b[1];for(j=2;j<=n;j++)k=k "\\\\" b[j];sub(/^ /,"\\s",k)}
+    END{ if(s==""||k=="")exit 1
+    print "[connection]\nid=Home\nuuid=6f6d616d-6f62-4c69-9a65-000000000001\ntype=wifi\ninterface-name=wlan0\n[wifi]\nssid=" hex(s) "\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=" k "\n[ipv4]\nmethod=auto\n[ipv6]\nmethod=auto"}' $W/wpa.conf; }
+case "$1" in
+take)
+    i=0; until c=$(first); do [ $i -lt 10 ] || { echo "omamobile is not running"; exit 1; }; sleep 0.5; i=$((i+1)); done; R=/proc/$c/root
+    [ -z "$(theirs NetworkManager)" ] && [ ! -d $G/giving ] || { echo "already handed over"; exit 1; }
+    [ -s $W/wpa.conf ] || { echo "no saved network"; exit 1; }
+    i=0; until [ -S $R/run/dbus/system_bus_socket ]; do [ $i -lt 20 ] || { echo "omamobile's message bus is not up"; exit 1; }; sleep 1; i=$((i+1)); done
+    # The Bluetooth start needs Wi-Fi and the chip; never cut into it.
+    if [ -d /run/bt-start ] && ! dmesg | grep -q "bt-start: .*\(is up\|STOP\)"; then echo "Bluetooth is still starting, try again in a minute"; exit 1; fi
+    mkdir -p $R/run/NetworkManager/conf.d $R/run/NetworkManager/system-connections; chmod 755 $R/run/NetworkManager $R/run/NetworkManager/conf.d
+    printf '[main]\nplugins=keyfile\ndhcp=internal\ndns=default\nrc-manager=file\nno-auto-default=*\nhostname-mode=none\n[keyfile]\nunmanaged-devices=*,except:interface-name:wlan0\n[device]\nwifi.scan-rand-mac-address=no\n[connection]\nwifi.cloned-mac-address=preserve\n' > $R/run/NetworkManager/conf.d/90-omamobile.conf
+    chmod 644 $R/run/NetworkManager/conf.d/90-omamobile.conf
+    profile > $R/run/NetworkManager/system-connections/home.nmconnection || { echo "cannot read the saved network"; exit 1; }
+    if bt-test info 2>/dev/null | grep -q "hci0: UP"; then bt-test down >/dev/null 2>&1 || { echo "Bluetooth did not go quiet, nothing changed"; exit 1; }; : > $G/bt-was-up; fi
+    # From here on the watcher is responsible, also if this command is cut off.
+    echo taking > $G/state; setsid "$0" watch >/dev/null 2>&1 </dev/null & echo $! > $G/watch
+    end "$(ours udhcpc)"; end "$(ours wpa_supplicant)"; rm -f $W/wpa.pid $W/dhcp.pid; ip addr flush dev wlan0
+    [ "$FAIL" = no-nm ] || setsid nsenter -t "$c" -m -u -i -p /usr/bin/env -i PATH=/usr/bin LANG=C.UTF-8 /usr/bin/unshare -m /usr/bin/setpriv --bounding-set $D --inh-caps $D /opt/setup/wifi-in.sh > $G/log 2>&1 </dev/null &
+    i=0; while [ $i -lt $((LIMIT+40)) ]; do s=$(cat $G/state 2>/dev/null); [ "$s" = ready ] && { echo "omamobile has Wi-Fi"; exit 0; }; [ -n "$s" ] || { echo "it did not work, Alpine has Wi-Fi again"; exit 1; }; sleep 1; i=$((i+1)); done; exit 1 ;;
+give) [ -e $G/state ] || { echo "Alpine has Wi-Fi already"; exit 0; }; give ;;
+watch) sleep 1; watch ;;
+status) echo "state: $(cat $G/state 2>/dev/null || echo Alpine)"; echo "NetworkManager: $(theirs NetworkManager) sign-in: theirs $(theirs wpa_supplicant) ours $(ours wpa_supplicant)"; online && echo online || echo offline; bt-test info 2>/dev/null | sed 's/,.*//' ;;
+*) sed -n 2,5p "$0" ;;
+esac

@@ -48,6 +48,10 @@ or missing, please open an issue and it will be fixed.
 
 ## Code by others inside this repository
 
+`gpu/triangle/samples.patch` is **Ryan Saari's** commit c223ae27c from omamobile's kernel, unchanged in substance.
+`gpu/interface/linear-filter.patch` changes **Mesa's** PowerVR driver as extended by FreeSilicon. `arch/` starts software by **omamobile**,
+**Omarchy**, **Hyprland**, **Quickshell** and **Arch Linux ARM**; none of it is included.
+
 `gpu/normal/normal.patch` includes DominicBoettger's fixes from PR 495, unchanged, in
 `pvr_ccb.c`, `pvr_ccb.h`, `pvr_job.c`, `pvr_queue.c` and `pvr_vm.c`. Only the changes to
 `pvr_laguna.c` and `pvr_power.c` come from this project.

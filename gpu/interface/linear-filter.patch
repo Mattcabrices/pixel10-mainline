@@ -1,0 +1,25 @@
+--- pvr_formats.orig.c	2027-01-02 00:12:08.454646920 -0500
++++ /root/pixel10/vk/src/mesa-036c26c8ea9e9bd70cad451387359e367c731cdd/src/imagination/vulkan/pvr_formats.c	2027-01-02 00:13:34.192782057 -0500
+@@ -523,7 +523,7 @@
+     * they differ.
+     */
+    VkDrmFormatModifierPropertiesListEXT *p = (void *)ext;
+-   const VkFormatFeatureFlags2 linear_features =
++   VkFormatFeatureFlags2 linear_features =
+       pvr_get_image_format_features2(pdevice, vk_format, VK_IMAGE_TILING_LINEAR);
+ 
+    /* We support LINEAR only yet */
+@@ -532,6 +532,13 @@
+       return;
+    }
+ 
++   /* Linear images shared through a modifier are 2D only here, and for 2D the
++    * hardware can filter them. Say so with the core flag too: compositors do
++    * not know the IMG one.
++    */
++   if (linear_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_2D_BIT_IMG)
++      linear_features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++
+    switch (ext->sType) {
+    case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
+       VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,

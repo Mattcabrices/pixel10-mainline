@@ -1,0 +1,29 @@
+#!/bin/sh
+# Enter the separate Arch system on the phone. The Alpine system is not touched.
+#   arch-sh up | down | run 'command'
+R=/data/arch/root
+up() {
+  grep -q " $R/proc " /proc/mounts && return 0
+  grep -q " $R " /proc/mounts || mount --bind "$R" "$R" || return 1
+  mount -t proc proc "$R/proc" && mount --bind /dev "$R/dev" && mount -t sysfs -o ro sys "$R/sys" || return 1
+  mkdir -p "$R/dev/pts" "$R/dev/shm"; [ -e "$R/dev/fd" ] || ln -s /proc/self/fd "$R/dev/fd"
+  grep -q " $R/dev/pts " /proc/mounts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts "$R/dev/pts"
+  grep -q " $R/dev/shm " /proc/mounts || mount -t tmpfs -o size=2g,mode=1777 shm "$R/dev/shm"
+  mount -t tmpfs -o size=4g,mode=1777 tmp "$R/tmp"
+  mount -t tmpfs -o mode=755 run "$R/run"
+}
+down() {
+  for d in run tmp dev/shm dev/pts sys dev proc; do
+    while grep -q " $R/$d " /proc/mounts; do umount "$R/$d" || return 1; done
+  done
+  while grep -q " $R " /proc/mounts; do umount "$R" || return 1; done
+}
+case "$1" in
+  up) up ;;
+  down) down ;;
+  run) up || exit 1; shift
+    # Name servers: the same link the session uses.
+    ln -sfn /run/resolv.conf "$R/etc/resolv.conf"; cat /etc/resolv.conf > "$R/run/resolv.conf"
+    exec chroot "$R" /usr/bin/env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin /bin/bash -c "$*" ;;
+  *) echo "arch-sh up|down|run CMD"; exit 2 ;;
+esac
