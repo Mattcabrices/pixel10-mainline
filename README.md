@@ -29,7 +29,7 @@ written by AI.
 | GPU compute through Vulkan | **81,367 small jobs, every answer checked, 0 wrong**, 35 °C peak |
 | Local AI on the CPU | Qwen4 35B (2-bit) as a coding assistant with file, command and web tools: about 5 tokens/s writing when hot, with no heat pauses. Qwen3.5-4B Q4_0: about 57 tokens/s reading, 10 writing |
 | Storage, Wi-Fi with SSH | Work. Wi-Fi now joins by itself about 15 seconds after start. It needs a small heartbeat to stay reachable |
-| Vibration | The driver loads at start and accepts buzz commands. Not yet confirmed by feel. See `haptics/` |
+| Vibration | Works: the driver loads at start, and buzzes at half strength were felt. See `haptics/` |
 | NFC | The controller switches on and off. Reading a tag is not tested |
 | Always-on processor (AoC) | Starts with the phone's own stock firmware and offers 99 services |
 | Bluetooth | **Works in a test:** BCM4390B1 over its direct serial port, firmware loaded, classic and low energy scans find devices, survives a full power cycle. Switched on by hand. Pairing and sound not tested. See `bluetooth/` |
