@@ -77,6 +77,7 @@ who made the decisions, approved each phone test and handled the phone.
   Claude wrote the device tree nodes and test modules, fixed a deadlock, built it all and ran the phone tests.
 - **New TPU driver** (`tpu/accel/`): written by **Gemini**, **Grok** and **Codex**. Claude fixed how it handles interrupted programs. **Codex** wrote the recovery after a
   timeout, **Claude** the start on first use and the idle power-off, and **Gemini** the proposed device names. Claude merged and corrected these and tested the driver on the phone.
+  **Gemini** found the GSA send timeout and the refused power call; Claude checked and fixed them.
 - **Camera**: **Gemini** wrote the sensor driver and its tests; Claude repaired both, built them and ran them. **Codex** studied how the cameras are powered.
 - **USB replug** (`usb/replug/`): **Codex** wrote the patches. Claude found why they were not enough, added the data switch and the start-up fix, and tested them on the phone.
 - **Vibration, RT6160 fixes and startup scripts**: Claude. Gemini and Codex worked on the vibration problem first. For the

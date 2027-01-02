@@ -47,13 +47,6 @@
 #define TPU_CIRC_IDX_MASK		(TPU_CIRC_QUEUE_WRAP_BIT - 1)
 #define TPU_CIRC_FULL_MASK		(TPU_CIRC_QUEUE_WRAP_BIT | TPU_CIRC_IDX_MASK)
 
-#if IS_ENABLED(CONFIG_FAULT_INJECTION)
-static unsigned int drop_next_vii_reply;
-module_param(drop_next_vii_reply, uint, 0600);
-MODULE_PARM_DESC(drop_next_vii_reply,
-		 "Test only: consume one matched VII reply without completing it");
-#endif
-
 static u32 circ_inc(u32 idx, u32 size)
 {
 	u32 wrap = idx & TPU_CIRC_QUEUE_WRAP_BIT;
@@ -312,19 +305,10 @@ VISIBLE_IF_KUNIT irqreturn_t tensor_vii_irq_handler(int irq, void *data)
 		if (pasid && pasid <= TPU_PASID_MAX)
 			job = mb->pending[pasid];
 		if (job && job->seq == le32_to_cpu(resp.seq)) {
-#if IS_ENABLED(CONFIG_FAULT_INJECTION)
-			if (xchg(&drop_next_vii_reply, 0)) {
-				dev_info(mb->dev, "Test: dropped one VII reply\n");
-				goto consumed_reply;
-			}
-#endif
 			job->response = resp;
 			mb->pending[pasid] = NULL;
 			complete(&job->done);
 		}
-#if IS_ENABLED(CONFIG_FAULT_INJECTION)
-consumed_reply:
-#endif
 		mb->resp_head = circ_inc(mb->resp_head, mb->queue_size);
 		consumed++;
 	}

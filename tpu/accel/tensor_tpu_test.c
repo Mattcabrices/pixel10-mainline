@@ -345,7 +345,7 @@ static int fake_gsa_cmd(struct device *gsa, enum gsa_tpu_cmd cmd)
 		if (fake.shutdown_entered) {
 			complete(fake.shutdown_entered);
 			if (!wait_for_completion_timeout(fake.shutdown_continue,
-						 msecs_to_jiffies(3000)))
+							 msecs_to_jiffies(3000)))
 				return -ETIMEDOUT;
 		}
 		if (fake.shutdown_ret)
@@ -1173,6 +1173,19 @@ static void tensor_setup_running_with_shared(struct tensor_test_ctx *c)
 	};
 }
 
+static int tensor_test_attach(struct tensor_ctx *ctx)
+{
+	struct tensor_tpu_hw *hw = ctx->tpu->hw;
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	mutex_lock(&hw->lock);
+	ret = tensor_ctx_attach_domain_hw_locked(ctx);
+	mutex_unlock(&hw->lock);
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+
 /* Lazy PASID setup refuses when TPU is not running and does no HW setup. */
 static void tensor_test_pasid_lazy_not_running(struct kunit *test)
 {
@@ -1182,7 +1195,7 @@ static void tensor_test_pasid_lazy_not_running(struct kunit *test)
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
 
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, ctx->domain_attached);
 	KUNIT_EXPECT_EQ(test, fake_iommu.alloc_calls, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu.attach_calls, 0u);
@@ -1202,7 +1215,7 @@ static void tensor_test_pasid_smmu_off(struct kunit *test)
 
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -EIO);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -EIO);
 	KUNIT_EXPECT_FALSE(test, ctx->domain_attached);
 	KUNIT_EXPECT_EQ(test, fake_iommu.attach_calls, 0u);
 	tensor_ctx_close(ctx);
@@ -1220,10 +1233,10 @@ static void tensor_test_pasid_two_clients_isolated(struct kunit *test)
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, a);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, b);
 
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(a), 0);
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(b), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(a), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(b), 0);
 	/* Idempotent second call does not allocate again. */
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(a), 0);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(a), 0);
 
 	KUNIT_EXPECT_GE(test, a->pasid, TPU_PASID_MIN);
 	KUNIT_EXPECT_GE(test, b->pasid, TPU_PASID_MIN);
@@ -1262,7 +1275,7 @@ static void tensor_test_pasid_exhaustion(struct kunit *test)
 	for (i = 0; i < TPU_PASID_MAX; i++) {
 		ctxs[i] = tensor_ctx_create(&c->tpu);
 		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctxs[i]);
-		KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctxs[i]), 0);
+		KUNIT_ASSERT_EQ(test, tensor_test_attach(ctxs[i]), 0);
 		KUNIT_ASSERT_GE(test, ctxs[i]->pasid, TPU_PASID_MIN);
 		KUNIT_ASSERT_LE(test, ctxs[i]->pasid, TPU_PASID_MAX);
 		KUNIT_EXPECT_FALSE(test, test_and_set_bit(ctxs[i]->pasid, &seen));
@@ -1271,13 +1284,13 @@ static void tensor_test_pasid_exhaustion(struct kunit *test)
 
 	extra = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, extra);
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(extra), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(extra), -ENOSPC);
 
 	freed_pasid = ctxs[3]->pasid;
 	tensor_ctx_close(ctxs[3]);
 	ctxs[3] = NULL;
 
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(extra), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(extra), 0);
 	KUNIT_EXPECT_EQ(test, extra->pasid, freed_pasid);
 
 	tensor_ctx_close(extra);
@@ -1299,28 +1312,28 @@ static void tensor_test_pasid_unwind_every_step(struct kunit *test)
 
 	/* 1. domain_alloc fails */
 	fake_iommu.fail_alloc_at = 1;
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -ENOMEM);
 	KUNIT_EXPECT_EQ(test, fake_iommu.active_domains, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu_active_maps(), 0u);
 	fake_iommu.fail_alloc_at = 0;
 
 	/* 2. second SHARED map fails: first map and domain unwound */
 	fake_iommu.fail_map_at = 2;
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -ENOMEM);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -ENOMEM);
 	KUNIT_EXPECT_EQ(test, fake_iommu.active_domains, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu_active_maps(), 0u);
 	fake_iommu.fail_map_at = 0;
 
 	/* 3. attach_pasid fails: both SHARED maps and domain unwound */
 	fake_iommu.fail_attach_at = 1;
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -ENODEV);
 	KUNIT_EXPECT_EQ(test, fake_iommu.active_domains, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu_active_maps(), 0u);
 	fake_iommu.fail_attach_at = 0;
 
 	/* 4. SMMU check fails after attach: detach, unmap, free unwound */
 	fake_iommu.smmu_to_break = c->smmu;
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -EIO);
+	KUNIT_EXPECT_EQ(test, tensor_test_attach(ctx), -EIO);
 	KUNIT_EXPECT_EQ(test, fake_iommu.active_domains, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu_active_maps(), 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu.attached_pasids, 0UL);
@@ -1328,7 +1341,7 @@ static void tensor_test_pasid_unwind_every_step(struct kunit *test)
 
 	/* 5. After restoring SMMU, PASID 1 is still free and succeeds */
 	tensor_set_smmu(c, BIT(0), BIT(0));
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctx), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(ctx), 0);
 	KUNIT_EXPECT_EQ(test, ctx->pasid, 1u);
 
 	tensor_ctx_close(ctx);
@@ -1348,7 +1361,7 @@ static void tensor_test_pasid_exit_during_setup(struct kunit *test)
 	tensor_ctx_get(ctx);
 
 	tensor_ctx_close(ctx);
-	KUNIT_EXPECT_EQ(test, tensor_ctx_ensure_domain(ctx), -ENODEV);
+	KUNIT_EXPECT_EQ(test, tensor_ctx_activate(ctx), -ENODEV);
 	KUNIT_EXPECT_EQ(test, fake_iommu.alloc_calls, 0u);
 	KUNIT_EXPECT_EQ(test, fake_iommu.attach_calls, 0u);
 	tensor_ctx_put(ctx);
@@ -1364,7 +1377,7 @@ static void tensor_test_pasid_quarantine_when_dead(struct kunit *test)
 	tensor_setup_running_with_shared(c);
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctx), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(ctx), 0);
 	quarantined_pasid = ctx->pasid;
 
 	c->hw.dead = true;
@@ -1387,7 +1400,7 @@ static void tensor_test_pasid_unbind_with_open_file(struct kunit *test)
 	tensor_setup_running_with_shared(c);
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctx), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(ctx), 0);
 	KUNIT_EXPECT_EQ(test, c->hw.active_pasid_ctxs, 1u);
 
 	tensor_ctx_fini_all(&c->tpu);
@@ -1410,7 +1423,7 @@ static void tensor_test_pasid_shutdown_blocked_while_active(struct kunit *test)
 	tensor_setup_running_with_shared(c);
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctx), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(ctx), 0);
 
 	KUNIT_EXPECT_EQ(test, tensor_shutdown_and_unload_locked(&c->tpu), -EBUSY);
 	KUNIT_EXPECT_TRUE(test, c->hw.dead);
@@ -1431,7 +1444,7 @@ static void tensor_test_pasid_unbind_quarantined_then_close(struct kunit *test)
 	tensor_setup_running_with_shared(c);
 	ctx = tensor_ctx_create(&c->tpu);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
-	KUNIT_ASSERT_EQ(test, tensor_ctx_ensure_domain(ctx), 0);
+	KUNIT_ASSERT_EQ(test, tensor_test_attach(ctx), 0);
 
 	c->hw.dead = true;
 	tensor_ctx_fini_all(&c->tpu);
@@ -3562,7 +3575,7 @@ static void tensor_recovery_timeout(struct kunit *test,
 	size_t avail = gen_pool_avail(c->hw.iremap_pool);
 
 	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
-			bytes, sizeof(bytes), f->sync, &f->output, 0, 0), -ETIMEDOUT);
+						bytes, sizeof(bytes), f->sync, &f->output, 0, 0), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, c->hw.recovering);
 	KUNIT_EXPECT_FALSE(test, c->hw.dead);
 	KUNIT_EXPECT_EQ(test, f->response.status, -ETIMEDOUT);
@@ -3644,13 +3657,13 @@ static void tensor_test_recovery_lost_reply(struct kunit *test)
 	task = kthread_run(tensor_submit_worker_fn, w, "tensor-reset-peer");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
 	KUNIT_ASSERT_TRUE(test, tensor_wait_for_pending(&c->hw.vii,
-			innocent->pasid, sync, &fence));
+							innocent->pasid, sync, &fence));
 	tensor_recovery_timeout(test, f);
 	KUNIT_EXPECT_EQ(test, fake_dma.maps, 1u);
 	KUNIT_EXPECT_EQ(test, fake_dma.unmaps, 0u);
 	KUNIT_EXPECT_EQ(test, refcount_read(&data->pages_pin_count), 2);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&w->done,
-			msecs_to_jiffies(3000)), 0ul);
+							  msecs_to_jiffies(3000)), 0ul);
 	KUNIT_EXPECT_EQ(test, w->ret, -EIO);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), -EIO);
 	dma_fence_put(fence);
@@ -3676,11 +3689,11 @@ static void tensor_test_recovery_lost_reply(struct kunit *test)
 	task = kthread_run(tensor_submit_worker_fn, w, "tensor-reset-next");
 	KUNIT_ASSERT_FALSE(test, IS_ERR(task));
 	KUNIT_ASSERT_TRUE(test, tensor_wait_for_pending(&c->hw.vii,
-			fresh->pasid, sync, &fence));
+							fresh->pasid, sync, &fence));
 	seq = c->hw.vii.pending[fresh->pasid]->seq;
 	tensor_deliver_vii_resp(&c->hw.vii, fresh->pasid, seq, 0, 42);
 	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&w->done,
-			msecs_to_jiffies(3000)), 0ul);
+							  msecs_to_jiffies(3000)), 0ul);
 	KUNIT_EXPECT_EQ(test, w->ret, 0);
 	KUNIT_EXPECT_EQ(test, peer_response->payload[0], 42);
 	KUNIT_EXPECT_EQ(test, dma_fence_get_status(fence), 1);
@@ -3796,7 +3809,7 @@ static void tensor_test_recovery_limit(struct kunit *test)
 
 		/* The preparation-only retention assertions apply to the first reset. */
 		KUNIT_EXPECT_EQ(test, tensor_submit_vii(old, NULL, &f->resp_bo,
-			NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+							NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
 		tensor_recovery_run(&c->tpu);
 		KUNIT_ASSERT_FALSE(test, c->hw.dead);
 		next = tensor_ctx_create(&c->tpu);
@@ -3806,7 +3819,7 @@ static void tensor_test_recovery_limit(struct kunit *test)
 		f->ctx = next;
 	}
 	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
-		NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+						NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, c->hw.dead);
 	KUNIT_EXPECT_EQ(test, c->hw.reset_count, (unsigned int)TENSOR_RESET_LIMIT);
 	KUNIT_EXPECT_EQ(test, fake_count_cmd(GSA_TPU_SHUTDOWN), (unsigned int)TENSOR_RESET_LIMIT);
@@ -3891,9 +3904,9 @@ static void tensor_test_recovery_remove(struct kunit *test)
 	INIT_WORK(&c->tpu.recovery_work, tensor_recovery_test_work);
 	kunit_activate_static_stub(test, tensor_recovery_queue, tensor_recovery_real_queue);
 	KUNIT_EXPECT_EQ(test, tensor_submit_vii(f->ctx, NULL, &f->resp_bo,
-		NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
+						NULL, 0, f->sync, &f->output, 0, 0), -ETIMEDOUT);
 	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&entered,
-			msecs_to_jiffies(3000)), 0ul);
+							  msecs_to_jiffies(3000)), 0ul);
 	/* Hold only ctx->lock so the worker cannot finish its detach phase. */
 	mutex_lock(&f->ctx->lock);
 	w->tpu = &c->tpu;
@@ -3913,7 +3926,7 @@ static void tensor_test_recovery_remove(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, completion_done(&w->done));
 	mutex_unlock(&f->ctx->lock);
 	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&w->done,
-			msecs_to_jiffies(3000)), 0ul);
+							  msecs_to_jiffies(3000)), 0ul);
 	flush_work(&c->tpu.recovery_work);
 	fake.shutdown_entered = NULL;
 	fake.shutdown_continue = NULL;

@@ -1,0 +1,47 @@
+Subject: TEST: pmdomain: google: report a refused secure power call as an error
+
+Some power domains are switched by a secure firmware call. When the
+firmware did not accept the call, the driver only warned and reported
+success, so Linux could touch hardware without power. Return -EIO.
+
+Also return -EINVAL for a domain marked both rpm-always-on and irq-safe.
+Probe cleaned up but reported success.
+
+Apply after 0012. Local test build, not for submission.
+
+---
+diff --git a/drivers/pmdomain/google/power_controller_main.c b/drivers/pmdomain/google/power_controller_main.c
+--- a/drivers/pmdomain/google/power_controller_main.c
++++ b/drivers/pmdomain/google/power_controller_main.c
+@@ -364,14 +364,21 @@
+ 	       pd->cpm_lpcm_sswrp_id == GENPD_LGA_SSWRP_AOC_ID;
+ }
+ 
+-static inline unsigned long lpcm_smc(struct power_domain *pd, bool power_on)
++static int lpcm_smc(struct power_domain *pd, bool power_on)
+ {
+ 	struct arm_smccc_res res;
+ 
+ 	arm_smccc_smc(SIP_SVC_PD_CONTROL, pd->genpd_sswrp_id,
+ 		      pd->cpm_lpcm_subdomain_id, power_on, 0, 0, 0, 0, &res);
+ 
+-	WARN_ON(res.a0);
++	/* The firmware did not accept the call: the domain did not switch. */
++	if (res.a0) {
++		dev_err(pd->power_controller->dev,
++			"LPCM SMC refused sswrp:%d sub-domain:%d, res.a0:%ld\n",
++			pd->genpd_sswrp_id, pd->cpm_lpcm_subdomain_id,
++			(long)res.a0);
++		return -EIO;
++	}
+ 	if ((unsigned long)res.a1) {
+ 		dev_err(pd->power_controller->dev, "Failed LPCM SMC request sswrp:%d "
+ 			"sub-domain:%d, res.a1:%lu\n", pd->genpd_sswrp_id,
+@@ -709,6 +716,7 @@
+ 
+ 			if (pd->genpd.flags & GENPD_FLAG_RPM_ALWAYS_ON) {
+ 				dev_err(dev, "rpm-always-on and irq-safe both set\n");
++				ret = -EINVAL;
+ 				of_node_put(child_np);
+ 				goto cleanup_pds;
+ 			}

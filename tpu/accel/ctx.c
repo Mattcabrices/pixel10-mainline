@@ -306,7 +306,7 @@ void tensor_ctx_reset_locked(struct tensor_ctx *ctx)
 	tensor_ctx_detach_domain_hw_locked(ctx);
 }
 
-static int tensor_ctx_attach_domain_hw_locked(struct tensor_ctx *ctx)
+VISIBLE_IF_KUNIT int tensor_ctx_attach_domain_hw_locked(struct tensor_ctx *ctx)
 {
 	struct tensor_tpu *tpu = ctx->tpu;
 	struct tensor_tpu_hw *hw = tpu->hw;
@@ -377,48 +377,7 @@ err_free_pasid:
 	tensor_pasid_free(tpu, pasid);
 	return ret;
 }
-
-int tensor_ctx_ensure_domain(struct tensor_ctx *ctx)
-{
-	struct tensor_tpu *tpu;
-	struct tensor_tpu_hw *hw;
-	int ret;
-
-	if (!ctx)
-		return -EINVAL;
-	tpu = ctx->tpu;
-	hw = tpu->hw;
-
-	mutex_lock(&ctx->lock);
-	if (READ_ONCE(ctx->reset_error)) {
-		ret = READ_ONCE(ctx->reset_error);
-		goto out_ctx;
-	}
-	if (ctx->closing) {
-		ret = -ENODEV;
-		goto out_ctx;
-	}
-	if (ctx->quarantined) {
-		ret = -EIO;
-		goto out_ctx;
-	}
-	if (ctx->domain_attached) {
-		ret = 0;
-		goto out_ctx;
-	}
-	if (!hw) {
-		ret = -ENODEV;
-		goto out_ctx;
-	}
-
-	mutex_lock(&hw->lock);
-	ret = tensor_ctx_attach_domain_hw_locked(ctx);
-	mutex_unlock(&hw->lock);
-out_ctx:
-	mutex_unlock(&ctx->lock);
-	return ret;
-}
-EXPORT_SYMBOL_IF_KUNIT(tensor_ctx_ensure_domain);
+EXPORT_SYMBOL_IF_KUNIT(tensor_ctx_attach_domain_hw_locked);
 
 /*
  * Give the client a VMBOX, starting the TPU if it is not running. Firmware

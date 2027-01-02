@@ -1,0 +1,105 @@
+Subject: TEST: soc: google: gsa: handle a send timeout and a stale reply buffer
+
+mbox_send_message() returns -ETIME when the message was not taken in time.
+The driver passed that on as an ordinary failure, so callers freed memory
+that the security chip could still be reading. Treat it like a lost answer:
+refuse further commands and return -ETIMEDOUT, so that callers keep the
+memory. The new KUnit test fails without this.
+
+Also forget the old reply buffer before reconnecting to a Trusty service.
+There is no test for that part.
+
+Apply after 0003. Local test build, not for submission.
+
+---
+diff --git a/drivers/soc/google/gsa.c b/drivers/soc/google/gsa.c
+--- a/drivers/soc/google/gsa.c
++++ b/drivers/soc/google/gsa.c
+@@ -46,6 +46,7 @@
+ #if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
+ #include <kunit/static_stub.h>
+ #include <kunit/test.h>
++#include <linux/mailbox_controller.h>
+ #endif
+ #include <linux/completion.h>
+ #include <linux/debugfs.h>
+@@ -278,6 +279,11 @@
+ 	ret = mbox_send_message(gsa->mbox_chan, req_buf);
+ 	if (ret < 0) {
+ 		dev_err(gsa->dev, "mbox cmd %#x send failed: %d\n", cmd, ret);
++		/* The command may still run: never treat this as a clean failure. */
++		if (ret == -ETIME) {
++			gsa->wedged = true;
++			ret = -ETIMEDOUT;
++		}
+ 		goto out;
+ 	}
+ 
+@@ -838,6 +844,10 @@
+ 		/* The service may have closed the connection: retry once */
+ 		if (!retried && ret == -ENOTCONN) {
+ 			retried = true;
++			mutex_lock(&tz->rsp_lock);
++			tz->rsp_buf = NULL;
++			tz->rsp_size = 0;
++			mutex_unlock(&tz->rsp_lock);
+ 			goto again;
+ 		}
+ 		goto detach;
+@@ -961,8 +971,56 @@
+ 	KUNIT_EXPECT_EQ(test, ctx->trusty_calls, 1u);
+ }
+ 
++#if IS_ENABLED(CONFIG_MAILBOX)
++static int gsa_test_send_data(struct mbox_chan *chan, void *data)
++{
++	return 0;	/* Accepted, but never reported as done. */
++}
++
++/* The mailbox core reports a message nobody took as -ETIME. */
++static void gsa_test_mailbox_send_timeout(struct kunit *test)
++{
++	static const struct mbox_chan_ops ops = { .send_data = gsa_test_send_data };
++	struct gsa_test_ctx *ctx = test->priv;
++	struct mbox_controller *mbox;
++	struct mbox_chan *chan;
++	struct gsa *gsa;
++	u32 err;
++
++	gsa = kunit_kzalloc(test, sizeof(*gsa), GFP_KERNEL);
++	mbox = kunit_kzalloc(test, sizeof(*mbox), GFP_KERNEL);
++	chan = kunit_kzalloc(test, sizeof(*chan), GFP_KERNEL);
++	KUNIT_ASSERT_TRUE(test, gsa && mbox && chan);
++
++	mbox->ops = &ops;
++	chan->mbox = mbox;
++	chan->cl = &gsa->mbox_cl;
++	chan->active_req = MBOX_NO_MSG;
++	chan->txdone_method = MBOX_TXDONE_BY_IRQ;
++	spin_lock_init(&chan->lock);
++	init_completion(&chan->tx_complete);
++	gsa->mbox_cl.tx_block = true;
++	gsa->mbox_cl.tx_tout = 20;
++	gsa->mbox_chan = chan;
++	mutex_init(&gsa->cmd_lock);
++	spin_lock_init(&gsa->irq_lock);
++	init_completion(&gsa->rsp);
++
++	kunit_activate_static_stub(test, gsa_cmd_timeout_inner, gsa_cmd_mbox_timeout);
++	KUNIT_EXPECT_EQ(test, gsa_cmd_timeout(gsa, GSA_MB_CMD_LOAD_TPU_FW_IMG,
++					      NULL, 0, NULL, 0, &err, 20), -ETIMEDOUT);
++	KUNIT_EXPECT_TRUE(test, gsa->wedged);
++	KUNIT_EXPECT_TRUE(test, ctx->guard.timed_out);
++	KUNIT_EXPECT_EQ(test, gsa_tz_xchg(NULL, NULL, 0, NULL, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->trusty_calls, 0u);
++}
++#endif
++
+ static struct kunit_case gsa_test_cases[] = {
+ 	KUNIT_CASE(gsa_test_mailbox_timeout),
++#if IS_ENABLED(CONFIG_MAILBOX)
++	KUNIT_CASE(gsa_test_mailbox_send_timeout),
++#endif
+ 	KUNIT_CASE(gsa_test_trusty_timeout),
+ 	{}
+ };

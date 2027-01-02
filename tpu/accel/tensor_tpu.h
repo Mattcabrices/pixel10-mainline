@@ -212,7 +212,6 @@ void tensor_ctx_get(struct tensor_ctx *ctx);
 void tensor_ctx_put(struct tensor_ctx *ctx);
 void tensor_ctx_close(struct tensor_ctx *ctx);
 void tensor_ctx_fini_all(struct tensor_tpu *tpu);
-int tensor_ctx_ensure_domain(struct tensor_ctx *ctx);
 int tensor_ctx_activate(struct tensor_ctx *ctx);
 
 int tensor_tpu_hw_init(struct tensor_tpu *tpu);

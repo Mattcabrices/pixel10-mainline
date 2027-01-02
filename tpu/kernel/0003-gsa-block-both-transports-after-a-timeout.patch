@@ -1,0 +1,281 @@
+Subject: TEST: soc: google: gsa: block both transports after a timeout
+
+A command that timed out may still be running in the security chip. Keep
+one record of a timeout for the mailbox and the Trusty link, and refuse
+everything on both until the phone is restarted. Includes KUnit tests with
+pretend transports.
+
+Apply after 0001. Local test build, not for submission.
+
+---
+diff --git a/drivers/soc/google/Kconfig b/drivers/soc/google/Kconfig
+--- a/drivers/soc/google/Kconfig
++++ b/drivers/soc/google/Kconfig
+@@ -34,6 +34,16 @@
+ 	  only the mailbox command can be tried (aoc_cmd_mbox=1), which no
+ 	  Google kernel uses.
+ 
++config GOOGLE_GSA_KUNIT_TEST
++	bool "KUnit tests for GSA timeout handling" if !KUNIT_ALL_TESTS
++	depends on KUNIT && GOOGLE_GSA_TRUSTY
++	default KUNIT_ALL_TESTS
++	help
++	  Exercise mailbox and Trusty timeouts with private fake transports.
++	  The tests do not access GSA hardware or change the live timeout state.
++	  They verify that a timeout in either transport prevents subsequent
++	  requests on both transports, including requests from other clients.
++
+ config GOOGLE_LGA_AOC
+ 	tristate "Google Tensor G5 (Laguna) AoC boot and IPC core"
+ 	depends on GOOGLE_GSA && MAILBOX && GOOGLE_MBA_CTRL && DEBUG_FS
+diff --git a/drivers/soc/google/gsa.c b/drivers/soc/google/gsa.c
+--- a/drivers/soc/google/gsa.c
++++ b/drivers/soc/google/gsa.c
+@@ -37,12 +37,16 @@
+  * message format follow Google's driver,
+  * google-modules/soc/gs/drivers/soc/google/gsa/ (gsa_mbox.[ch], gsa_core.c,
+  * gsa_tz.c, hwmgr-ipc.h). Unlike Google's driver, a mailbox command that
+- * gets no answer times out, and the mailbox is then refused until reload.
++ * gets no answer times out, blocking both transports until restart.
+  *
+  * Copyright (C) 2020 Google LLC
+  */
+ 
+ #include <linux/bits.h>
++#if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
++#include <kunit/static_stub.h>
++#include <kunit/test.h>
++#endif
+ #include <linux/completion.h>
+ #include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
+@@ -329,13 +333,18 @@
+ }
+ #endif
+ 
+-static int gsa_cmd_timeout(struct gsa *gsa, u32 cmd, const u32 *req_args,
+-			   u32 req_argc, u32 *rsp_args, u32 rsp_max,
+-			   u32 *gsa_err, unsigned int timeout_ms)
++static int gsa_cmd_timeout_inner(struct gsa *gsa, u32 cmd, const u32 *req_args,
++				 u32 req_argc, u32 *rsp_args, u32 rsp_max,
++				 u32 *gsa_err, unsigned int timeout_ms)
+ {
+ 	u32 rsp_cmd, err, argc, i;
+ 	int ret;
+ 
++#if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(gsa_cmd_timeout_inner, gsa, cmd, req_args,
++				   req_argc, rsp_args, rsp_max, gsa_err, timeout_ms);
++#endif
++
+ 	if (req_argc + 2 > MBOX_SR_NUM)
+ 		return -EINVAL;
+ 
+@@ -406,6 +415,49 @@
+ 	return ret;
+ }
+ 
++/*
++ * A timed-out command may still be executing. Serialize both transports
++ * and reject subsequent commands even if the supplier is rebound.
++ */
++struct gsa_guard {
++	/* Serializes requests and protects the timeout latch. */
++	struct mutex lock;
++	bool timed_out;
++};
++
++static struct gsa_guard *gsa_get_guard(void)
++{
++	static struct gsa_guard guard = {
++		.lock = __MUTEX_INITIALIZER(guard.lock),
++	};
++
++#if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(gsa_get_guard);
++#endif
++	return &guard;
++}
++
++static int gsa_cmd_timeout(struct gsa *gsa, u32 cmd, const u32 *req_args,
++			   u32 req_argc, u32 *rsp_args, u32 rsp_max,
++			   u32 *gsa_err, unsigned int timeout_ms)
++{
++	struct gsa_guard *guard = gsa_get_guard();
++	int ret;
++
++	mutex_lock(&guard->lock);
++	if (guard->timed_out) {
++		*gsa_err = 0;
++		ret = -EIO;
++	} else {
++		ret = gsa_cmd_timeout_inner(gsa, cmd, req_args, req_argc,
++					    rsp_args, rsp_max, gsa_err, timeout_ms);
++		if (ret == -ETIMEDOUT)
++			guard->timed_out = true;
++	}
++	mutex_unlock(&guard->lock);
++	return ret;
++}
++
+ static int gsa_cmd(struct gsa *gsa, u32 cmd, const u32 *req_args, u32 req_argc,
+ 		   u32 *rsp_args, u32 rsp_max, u32 *gsa_err)
+ {
+@@ -474,9 +526,12 @@
+ }
+ 
+ /**
+- * gsa_load_aoc_fw_image() - authenticate and load an AoC firmware image
++ * gsa_load_fw_image_mbox() - authenticate and load a firmware image
+  * @dev: the GSA device, from gsa_get_device()
+- * @header: DMA address (for the GSA device) of the 4 KiB image header
++ * @cmd: mailbox authentication command
++ * @req: command argument words
++ * @req_argc: number of argument words
++ * @header: DMA address (for the GSA device) of the image header
+  * @body: physical address of the image body, at its load address
+  *
+  * On success the GSA has locked the body: the AP must not access it any
+@@ -736,13 +791,16 @@
+ }
+ 
+ /* Send @req, wait for the reply. Returns the reply length or an error. */
+-static int gsa_tz_xchg(struct gsa_tz *tz, const void *req, size_t req_len,
+-		       void *rsp, size_t rsp_size)
++static int gsa_tz_xchg_inner(struct gsa_tz *tz, const void *req, size_t req_len,
++			     void *rsp, size_t rsp_size)
+ {
+ 	struct tipc_msg_buf *txbuf;
+ 	bool retried = false;
+ 	int ret;
+ 
++#if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
++	KUNIT_STATIC_STUB_REDIRECT(gsa_tz_xchg_inner, tz, req, req_len, rsp, rsp_size);
++#endif
+ 	mutex_lock(&tz->req_lock);
+ 	if (tz->closed) {
+ 		ret = -ENODEV;
+@@ -778,7 +836,7 @@
+ 		tipc_chan_put_txbuf(tz->chan, txbuf);
+ 		gsa_tz_close(tz);
+ 		/* The service may have closed the connection: retry once */
+-		if (!retried) {
++		if (!retried && ret == -ENOTCONN) {
+ 			retried = true;
+ 			goto again;
+ 		}
+@@ -810,6 +868,114 @@
+ 	return ret;
+ }
+ 
++static int gsa_tz_xchg(struct gsa_tz *tz, const void *req, size_t req_len,
++		       void *rsp, size_t rsp_size)
++{
++	struct gsa_guard *guard = gsa_get_guard();
++	int ret;
++
++	mutex_lock(&guard->lock);
++	if (guard->timed_out) {
++		ret = -EIO;
++	} else {
++		ret = gsa_tz_xchg_inner(tz, req, req_len, rsp, rsp_size);
++		if (ret == -ETIMEDOUT)
++			guard->timed_out = true;
++	}
++	mutex_unlock(&guard->lock);
++	return ret;
++}
++
++#if IS_ENABLED(CONFIG_GOOGLE_GSA_KUNIT_TEST)
++/* Included in gsa.c for access to its private transports. */
++struct gsa_test_ctx {
++	struct gsa_guard guard;
++	unsigned int mailbox_calls;
++	unsigned int trusty_calls;
++};
++
++static struct gsa_guard *gsa_test_guard(void)
++{
++	struct gsa_test_ctx *ctx = kunit_get_current_test()->priv;
++
++	return &ctx->guard;
++}
++
++static int gsa_test_mailbox(struct gsa *gsa, u32 cmd, const u32 *req_args,
++			    u32 req_argc, u32 *rsp_args, u32 rsp_max,
++			    u32 *gsa_err, unsigned int timeout_ms)
++{
++	struct gsa_test_ctx *ctx = kunit_get_current_test()->priv;
++
++	ctx->mailbox_calls++;
++	return -ETIMEDOUT;
++}
++
++static int gsa_test_trusty(struct gsa_tz *tz, const void *req, size_t req_len,
++			   void *rsp, size_t rsp_size)
++{
++	struct gsa_test_ctx *ctx = kunit_get_current_test()->priv;
++
++	ctx->trusty_calls++;
++	return -ETIMEDOUT;
++}
++
++static int gsa_test_init(struct kunit *test)
++{
++	struct gsa_test_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
++
++	if (!ctx)
++		return -ENOMEM;
++	test->priv = ctx;
++	mutex_init(&ctx->guard.lock);
++	kunit_activate_static_stub(test, gsa_get_guard, gsa_test_guard);
++	kunit_activate_static_stub(test, gsa_cmd_timeout_inner, gsa_test_mailbox);
++	kunit_activate_static_stub(test, gsa_tz_xchg_inner, gsa_test_trusty);
++	return 0;
++}
++
++static void gsa_test_mailbox_timeout(struct kunit *test)
++{
++	struct gsa_test_ctx *ctx = test->priv;
++	u32 err;
++
++	KUNIT_EXPECT_EQ(test, gsa_cmd_timeout(NULL, GSA_MB_CMD_LOAD_TPU_FW_IMG,
++					      NULL, 0, NULL, 0, &err, 1), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, gsa_tz_xchg(NULL, NULL, 0, NULL, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, gsa_cmd_timeout(NULL, GSA_MB_CMD_LOAD_AOC_FW_IMG,
++					      NULL, 0, NULL, 0, &err, 1), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->mailbox_calls, 1u);
++	KUNIT_EXPECT_EQ(test, ctx->trusty_calls, 0u);
++}
++
++static void gsa_test_trusty_timeout(struct kunit *test)
++{
++	struct gsa_test_ctx *ctx = test->priv;
++	u32 err;
++
++	KUNIT_EXPECT_EQ(test, gsa_tz_xchg(NULL, NULL, 0, NULL, 0), -ETIMEDOUT);
++	KUNIT_EXPECT_EQ(test, gsa_cmd_timeout(NULL, GSA_MB_CMD_LOAD_TPU_FW_IMG,
++					      NULL, 0, NULL, 0, &err, 1), -EIO);
++	KUNIT_EXPECT_EQ(test, gsa_tz_xchg(NULL, NULL, 0, NULL, 0), -EIO);
++	KUNIT_EXPECT_EQ(test, ctx->mailbox_calls, 0u);
++	KUNIT_EXPECT_EQ(test, ctx->trusty_calls, 1u);
++}
++
++static struct kunit_case gsa_test_cases[] = {
++	KUNIT_CASE(gsa_test_mailbox_timeout),
++	KUNIT_CASE(gsa_test_trusty_timeout),
++	{}
++};
++
++static struct kunit_suite gsa_test_suite = {
++	.name = "gsa-timeout",
++	.init = gsa_test_init,
++	.test_cases = gsa_test_cases,
++};
++
++kunit_test_suite(gsa_test_suite);
++#endif
++
+ static int gsa_tz_state_cmd(struct gsa_tz *tz, u32 cmd)
+ {
+ 	struct {

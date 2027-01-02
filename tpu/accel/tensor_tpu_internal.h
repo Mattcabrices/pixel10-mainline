@@ -245,6 +245,7 @@ int tensor_submit_vii(struct tensor_ctx *ctx, struct drm_gem_shmem_object *cmd_b
 		      struct drm_gem_shmem_object *resp_bo, const void *bytes,
 		      u32 size, struct drm_syncobj *sync, struct iosys_map *output,
 		      u64 offset, long timeout);
+int tensor_ctx_attach_domain_hw_locked(struct tensor_ctx *ctx);
 int tensor_window(struct device *dev, u64 *start, u64 *end);
 int tensor_ioctl_map(struct drm_device *drm, void *data, struct drm_file *file);
 int tensor_ioctl_unmap(struct drm_device *drm, void *data, struct drm_file *file);

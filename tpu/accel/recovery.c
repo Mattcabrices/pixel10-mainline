@@ -90,7 +90,7 @@ static int tensor_recovery_off_locked(struct tensor_tpu *tpu)
 	hw->fw_running = false;
 	hw->fw_loaded = false;
 	hw->enabled_pasids = 0;
-	dev_info(tpu->dev, "VII recovery: GSA confirmed INACTIVE\n");
+	dev_dbg(tpu->dev, "VII recovery: GSA confirmed INACTIVE\n");
 	return 0;
 }
 

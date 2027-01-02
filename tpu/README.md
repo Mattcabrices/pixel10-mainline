@@ -31,7 +31,7 @@ Not proven: that the TPU's memory protection blocks a bad access.
 | `driver/0002-limit-firmware-starts.patch` | **Test only.** Refuses more firmware starts than `test_max_starts` per boot. Used in every run above |
 | `driver/compat/`, `Kbuild`, `config.fixed.h`, `goog-mba-cpm-iface.h` | What it needs to build outside Google's tree. The last file is Google's, unchanged |
 | `driver/build.sh` | Puts it all together and builds `iif.ko` and `buenos.ko` |
-| `kernel/` | Device tree nodes, and the GSA calls for loading and starting TPU firmware. Apply after everything in `patches/kernel/` |
+| `kernel/` | Device tree nodes, the GSA calls for loading and starting TPU firmware, and two fixes for GSA timeouts. Apply after everything in `patches/kernel/` |
 | `smmu-test/tpu-smmu.c` | Starts the TPU's memory protection (SMMU) and checks it through three power cycles |
 | `image-17/nodes/tpu-nodes-on.c` | Switches on the GSA, IIF and TPU nodes by hand, only if the SMMU is running |
 | `tests/tpu_stress.cpp` | The stress test, built against FreeTPU |

@@ -301,7 +301,7 @@ static int tensor_unmap_ns_mappings(struct tensor_tpu *tpu)
 		size_t p;
 
 		if (m->size && (!domain ||
-		    iommu_unmap(domain, m->daddr, m->size) != m->size)) {
+				iommu_unmap(domain, m->daddr, m->size) != m->size)) {
 			tensor_tpu_mark_dead_locked(tpu, "Incomplete firmware unmap");
 			return -EIO;
 		}
@@ -1183,13 +1183,13 @@ static int tensor_start_locked(struct tensor_tpu *tpu)
 	if (ret)
 		goto err_cleanup;
 
-	dev_info(tpu->dev,
-		 "TPU started: flavor=%u cl=%u build=%llu boot_stage=%#x shared_maps=%u\n",
-		 le32_to_cpu(hw->fw_info.fw_flavor),
-		 le32_to_cpu(hw->fw_info.fw_changelist),
-		 le64_to_cpu(hw->fw_info.fw_build_time),
-		 tensor_mbox_boot_stage(&hw->kci),
-		 hw->num_shared_maps);
+	dev_dbg(tpu->dev,
+		"TPU started: flavor=%u cl=%u build=%llu boot_stage=%#x shared_maps=%u\n",
+		le32_to_cpu(hw->fw_info.fw_flavor),
+		le32_to_cpu(hw->fw_info.fw_changelist),
+		le64_to_cpu(hw->fw_info.fw_build_time),
+		tensor_mbox_boot_stage(&hw->kci),
+		hw->num_shared_maps);
 
 	release_firmware(fw);
 	return 0;
@@ -1279,7 +1279,7 @@ static int tensor_tpu_runtime_suspend(struct device *dev)
 		if (ret)
 			ret = -EBUSY; /* Not a runtime PM error: TPU is dead. */
 		else if (running)
-			dev_info(dev, "TPU stopped\n");
+			dev_dbg(dev, "TPU stopped\n");
 	}
 	mutex_unlock(&hw->lock);
 	return ret;
